@@ -1,0 +1,5 @@
+<resources>
+    <item type="id" name="https_status" />
+    <item type="id" name="google_status" />
+    <item type="id" name="verify_https" />
+</resources>

@@ -1,0 +1,41 @@
+plugins {
+    id 'com.android.application' version '9.1.0'
+    // Align AGP's Kotlin tooling with the locally verified Gradle toolchain.
+    id 'org.jetbrains.kotlin.android' version '2.4.0' apply false
+}
+
+android {
+    namespace = 'com.unispace.acceptance'
+    compileSdk = 36
+
+    defaultConfig {
+        // Match the verified B3 debug package so its OAuth registration can be reused.
+        applicationId = 'com.unispace.pilot.unispace_oauth_pilot'
+        minSdk = 28
+        targetSdk = 36
+        versionCode = 10
+        versionName = 'b10-acceptance'
+        testInstrumentationRunner = 'com.unispace.acceptance.HttpsSmokeInstrumentation'
+    }
+
+    signingConfigs {
+        debug {
+            def existingKey = providers.gradleProperty('b10DebugKeystore').getOrNull()
+            if (existingKey == null || !file(existingKey).isFile()) {
+                throw new GradleException('Supply the existing B3 debug keystore with -Pb10DebugKeystore.')
+            }
+            storeFile = file(existingKey)
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.credentials:credentials:1.6.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.6.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.2.1'
+}
