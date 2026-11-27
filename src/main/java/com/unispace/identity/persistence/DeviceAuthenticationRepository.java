@@ -150,14 +150,15 @@ public class DeviceAuthenticationRepository {
                     AND expires_at>UTC_TIMESTAMP(6)
                 """,number(flow.flowId()),number(flow.userId())));
         return insert("""
-                INSERT INTO auth_sessions(user_id,device_id,refresh_token_hash,created_at,expires_at)
-                VALUES (?,?,?,?,?)
+                INSERT INTO auth_sessions(user_id,device_id,refresh_token_hash,created_at,expires_at,source_auth_flow_id)
+                VALUES (?,?,?,?,?,?)
                 """, sql -> {
             sql.setBigDecimal(1,number(flow.userId()));
             sql.setBigDecimal(2,number(device));
             sql.setString(3,digest);
             sql.setObject(4,now);
             sql.setObject(5,expires);
+            sql.setBigDecimal(6,number(flow.flowId()));
         });
     }
 

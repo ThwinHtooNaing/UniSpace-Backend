@@ -1,0 +1,4960 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: UniSpace Backend API Blueprint
+  version: 0.1.0-review
+  description: Canonical repository inventory for review. Functional requirements and B3 security decisions
+    are approved at their own sources. This blueprint is REVIEW-only. IMPLEMENTED identifies a current controller
+    operation and PROPOSED identifies an unimplemented review candidate. The proposal inventory never grants
+    API authorization. Universal errors primarily use the domain problem shape. Spring may handle routing,
+    content negotiation and malformed transport requests before the controller. Application success and domain
+    errors use no-store.
+servers:
+- url: /api/v1
+  description: Set the deployment origin in Flutter.
+tags:
+- name: Google provider
+- name: Onboarding
+- name: Device trust
+- name: Sessions
+- name: Identity
+- name: Administration
+- name: Channels and Membership
+- name: Uploads
+- name: Files and Media
+- name: File Management and Trash
+- name: Notifications
+x-flutter-integration:
+- Use TLS and keep credentials in secure storage. Exclude bearer tokens, refresh credentials and OTP values
+  from logs, analytics and crash reports.
+- Persist the current replacement refresh token before releasing waiters. Serialize refresh per session. If
+  rotation has an ambiguous result, reauthenticate instead of resending a spent token.
+- Keep access and restricted flow tokens separate. Use explicit JSON with only documented fields. Treat challenge
+  handles, user IDs and cursors as strings.
+- Follow the returned nextAction and use stored device handles only with the matching private key. Use the
+  B3 device possession protocol and its test vector.
+- Read current authorization on resume or access denial. Stop paginating at null nextCursor. Handle known problem
+  codes and fall back to HTTP status for unknown codes.
+- Read Personal Details with a full access session. Use the current profile membership object for channel ID,
+  name and ownership. A null membership means the caller is outside all channels.
+- For Google linking, request a fresh LINK_PROVIDER challenge using the same full session, then submit the
+  nonce-bound Google proof. After an ambiguous result, read linked status. Apple sign-in is deferred for the
+  Android MVP and is planned to appear as Coming Soon.
+- Send the roleVersion from Admin user detail as expectedRoleVersion. On STALE_ROLE_VERSION, reread the detail
+  before showing the next confirmation.
+- Treat role-request IDs as strings. If submission returns an ambiguous result, check your request history
+  before retrying. A matching pending request is reused, and a submission after rejection can create a new request.
+- Flutter Day 2 offline delivery is a client checkpoint. Backend APIs still need device, live SMTP, deployment
+  and wire acceptance.
+- Channel IDs, request IDs, version values and cursors are decimal strings. On stale confirmation,
+  refresh the channel or management listing before retrying. Use the current target queue authority
+  and stop paginating at null nextCursor.
+- Display the ownership notice before submitting a request to an empty channel. Keep source membership
+  in the UI until a switch is approved. A failed approval leaves the request pending. Resolve an
+  ambiguous submission by reading your own request history and using the returned request ID.
+- Persist the upload ID and local file access for resume. Poll status for the authoritative completed parts.
+  Slice bytes using the stored plan. PUT each part directly with the signed request headers. Request fresh
+  authorization only for missing or rejected parts. Keep a maximum of three active transfers per device.
+- Poll after accepted completion and display a file link only when the session is COMPLETED. A terminal
+  session may show outstanding cleanup. All seven B6 operations were activated under the isolated test profile
+  with V5 and fake storage and scanning. Production activation requires an approved rollout.
+- A completed upload retains its original upload ID, channel snapshot and file ID. If a later file change hides
+  the receipt filename, fetch current file metadata with a full session and current channel access.
+- Obtain a current file grant before viewing or export. Send GET with the signed headers to storage and keep
+  the UniSpace bearer on the backend. Video clients can add a single Range header. Keep signed URLs out of
+  logs. A previously issued grant can remain valid for up to two minutes after permission loss.
+- Treat permanent deletion 202 as a durable request. The file becomes unavailable immediately and physical
+  deletion is confirmed asynchronously. An exported device copy remains under the device owner's control.
+- Use the inbox unread-count endpoint for the badge. Treat notification destinations as references and authorize
+  each destination through its resource API. An unset push preference has a null value.
+x-reviewed-sources:
+- ../drafts/B3/UniSpace_B3_D10_20_Authentication_OpenAPI_3_1_REVIEW.yaml
+- ../drafts/B4/UniSpace_B4_Administration_OpenAPI_3_1_REVIEW.yaml
+- ../architecture/B3/B3-I09_Authentication_Verification.md
+- ../architecture/B3/Device_Possession_Protocol_v1.md
+x-operator-workflows:
+- name: First Admin provisioning
+  requirement: FR-005
+  status: TESTED
+  transport: Non-web operator service
+  operationalAvailability: BLOCKED
+  scope: The operator transaction verifies a nominated B3 session and its OTP-authorized enrollment under the
+    V3 guard. Operational invocation requires a trusted deployment approval adapter and an authorized target.
+    The workflow has no HTTP operation.
+x-missing-capabilities:
+- module: Identity
+  status: DEFERRED
+  requirements: [FR-003]
+  scope: Apple sign-in is deferred for the current Android MVP. The provider enum and future Apple-native
+    exchange shape are retained for review.
+- module: Identity
+  status: BLOCKED
+  requirements: [FR-004, FR-113, FR-118, FR-127, FR-135, FR-167]
+  scope: Google identity and activation are covered by isolated tests. Full dual-provider requirements depend
+    on an approved Apple phase. Reinstall and client session restoration require device acceptance.
+- module: Uploads and Storage
+  status: BLOCKED
+  requirements:
+  - FR-037
+  - FR-039
+  - FR-041
+  - FR-044
+  - FR-149
+  scope: Live private R2, deployed scanner and format acceptance, Flutter transfer scheduling and client integration.
+    The seven upload operations passed isolated verification with disposable MySQL V5.
+- module: Library and Media
+  status: BLOCKED
+  requirements: [FR-060, FR-061, FR-062, FR-063, FR-064, FR-065, FR-066, FR-160, FR-161, FR-162, FR-164, FR-165]
+  scope: Live R2 and Flutter playback, viewer and native export acceptance. The backend supplies original-file
+    access and an explicit presentation fallback.
+- module: File Management and Trash
+  status: BLOCKED
+  requirements: [FR-070, FR-073, FR-074]
+  scope: Live R2 deletion, production recovery and deployment activation remain open.
+- module: Notifications
+  status: BLOCKED
+  requirements: [FR-088, FR-089]
+  scope: Device endpoint lifecycle, optional push scheduling and provider acceptance require separate approval.
+    Opening typed inbox destinations in Flutter requires client integration and current destination authorization.
+    The four push settings work independently of stored inbox delivery. An unset push preference has no approved
+    effective default. Announcement publishing has no approved MVP contract.
+- module: Audit
+  status: BLOCKED
+  requirements: [FR-155]
+  scope: Ordinary audit retention is enforced. Operator replay receipt disposition and any institution-specific
+    hold policy remain open.
+paths:
+  /auth/challenges:
+    post:
+      tags:
+      - Google provider
+      operationId: createAuthChallenge
+      summary: Start a provider challenge
+      description: Optional purpose defaults to SIGN_IN. LINK_PROVIDER issuance requires a current access JWT.
+        APPLE is deferred and returns AUTH_PROVIDER_UNAVAILABLE when this controller is enabled.
+        Provider challenges require server Google configuration. Public issuance throttling is outstanding.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-002
+      - FR-113
+      - FR-167
+      security:
+      - {}
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChallengeRequest'
+      responses:
+        '201':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderChallenge'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        '401':
+        - AUTHENTICATION_REQUIRED
+        '403':
+        - ACCESS_DENIED
+        - ACCOUNT_DISABLED
+        '503':
+        - AUTH_PROVIDER_UNAVAILABLE
+        - AUTH_STATE_UNAVAILABLE
+  /auth/provider-exchange:
+    post:
+      tags:
+      - Google provider
+      operationId: exchangeProviderIdentity
+      summary: Exchange a Google identity token
+      description: Exchange consumes a SIGN_IN challenge and returns a restricted flow. APPLE is deferred
+        when this controller is enabled. authorizationCode and other additional fields fail request validation
+        before provider dispatch. ACTIVE returns DEVICE_PROOF_REQUIRED as a cue to start the device challenge.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-002
+      - FR-004
+      - FR-113
+      - FR-114
+      - FR-127
+      - FR-136
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderExchangeRequest'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestrictedFlow'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        '401':
+        - AUTH_CHALLENGE_INVALID_OR_EXPIRED
+        - AUTH_NONCE_MISMATCH
+        - AUTH_PROVIDER_INVALID
+        - AUTHENTICATION_REQUIRED
+        '403':
+        - ACCESS_DENIED
+        - ACCOUNT_DISABLED
+        '503':
+        - AUTH_PROVIDER_UNAVAILABLE
+        - AUTH_STATE_UNAVAILABLE
+  /me/onboarding:
+    get:
+      tags:
+      - Onboarding
+      operationId: getOnboarding
+      summary: Read saved registration progress
+      description: Available to a current provisional flow. Progress omits a lost OTP challenge ID. Retain
+        that ID securely or resend after cooldown.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-114
+      - FR-115
+      - FR-132
+      - FR-133
+      - FR-135
+      - FR-136
+      security:
+      - FlowBearer: []
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OnboardingProgress'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /me/onboarding/profile:
+    put:
+      tags:
+      - Onboarding
+      operationId: updateOnboardingProfile
+      summary: Save provisional profile
+      description: Names and Student ID are trimmed and validated against current policy. Unrelated saved values
+        remain available after a rejection.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-115
+      - FR-116
+      - FR-117
+      - FR-123
+      - FR-132
+      - FR-134
+      security:
+      - FlowBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfile'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OnboardingProgress'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - STUDENT_ID_INVALID
+        '409':
+        - STUDENT_ID_CONFLICT
+  /me/university-email/challenges:
+    post:
+      tags:
+      - Onboarding
+      operationId: createUniversityEmailChallenge
+      summary: Send a registration OTP
+      description: Requires the email step. The server checks the exact institutional domain. Sending again
+        after cooldown replaces the old code.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-118
+      - FR-119
+      - FR-120
+      - FR-122
+      - FR-156
+      security:
+      - FlowBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailChallengeRequest'
+      responses:
+        '201':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailChallenge'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/Http429'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - EMAIL_DOMAIN_NOT_ALLOWED
+        '429':
+        - OTP_RATE_LIMITED
+        '503':
+        - EMAIL_SERVICE_UNAVAILABLE
+        - AUTH_STATE_UNAVAILABLE
+  /me/university-email/verify:
+    post:
+      tags:
+      - Onboarding
+      operationId: verifyUniversityEmailOtp
+      summary: Verify registration OTP
+      description: Successful verification commits account activation and enrollment eligibility for this flow.
+        Complete device proof before opening protected resources.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-004
+      - FR-121
+      - FR-123
+      - FR-124
+      - FR-129
+      - FR-156
+      security:
+      - FlowBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyEmail'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifiedEmail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - OTP_INVALID
+        - OTP_EXPIRED
+        - OTP_ATTEMPTS_EXCEEDED
+        - STUDENT_ID_INVALID
+        - EMAIL_DOMAIN_NOT_ALLOWED
+        '409':
+        - EMAIL_CONFLICT
+  /auth/device-challenges:
+    post:
+      tags:
+      - Device trust
+      operationId: createDeviceChallenge
+      summary: Start device verification
+      description: Requires an active device-verification flow. Send an existing handle only when its private
+        key is available. Branch on nextAction. Call start again to resend device OTP.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-125
+      - FR-127
+      - FR-128
+      - FR-129
+      - FR-137
+      - FR-156
+      - FR-158
+      security:
+      - FlowBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartDevice'
+      responses:
+        '201':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceChallenge'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/Http429'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - DEVICE_CHALLENGE_INVALID
+        '429':
+        - OTP_RATE_LIMITED
+        '503':
+        - EMAIL_SERVICE_UNAVAILABLE
+        - AUTH_STATE_UNAVAILABLE
+  /auth/device-challenges/{id}/verify-otp:
+    post:
+      tags:
+      - Device trust
+      operationId: verifyDeviceOtp
+      summary: Verify a new-device OTP
+      description: id is the enrollment handle. Verification authorizes key registration for that enrollment.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-128
+      - FR-129
+      - FR-156
+      security:
+      - FlowBearer: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/EnrollmentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyDeviceOtp'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnrollmentReady'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - DEVICE_CHALLENGE_INVALID
+        - OTP_INVALID
+        - OTP_EXPIRED
+        - OTP_ATTEMPTS_EXCEEDED
+        '403':
+        - ACCESS_DENIED
+        - DEVICE_VERIFICATION_REQUIRED
+        - ACCOUNT_DISABLED
+  /auth/device-challenges/{id}/register-key:
+    post:
+      tags:
+      - Device trust
+      operationId: registerDeviceKey
+      summary: Register the P-256 public key
+      description: id is the enrollment handle. Submit public coordinates only and keep the private key in
+        device storage.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-129
+      - FR-158
+      security:
+      - FlowBearer: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/EnrollmentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterDeviceKey'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceProofChallenge'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - DEVICE_CHALLENGE_INVALID
+        - DEVICE_KEY_INVALID
+        '409':
+        - DEVICE_KEY_CONFLICT
+  /auth/device-challenges/{id}/verify-proof:
+    post:
+      tags:
+      - Device trust
+      operationId: verifyDeviceProof
+      summary: Complete bound device proof
+      description: id is the proof handle. Sign the decoded payloadToSign bytes, then submit the DER signature
+        as unpadded base64url. Success follows committed proof consumption, trust and session creation.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-006
+      - FR-124
+      - FR-125
+      - FR-129
+      - FR-137
+      - FR-158
+      security:
+      - FlowBearer: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ProofId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyDeviceProof'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        - DEVICE_CHALLENGE_INVALID_OR_EXPIRED
+        - DEVICE_SIGNATURE_INVALID
+        '403':
+        - ACCESS_DENIED
+        - DEVICE_TRUST_REVOKED
+        - ACCOUNT_DISABLED
+        '409':
+        - DEVICE_KEY_CONFLICT
+  /auth/refresh:
+    post:
+      tags:
+      - Sessions
+      operationId: refreshSession
+      summary: Rotate a refresh credential
+      description: Send only the refresh JSON body and omit Authorization. A recognized consumed credential
+        revokes its family before returning REFRESH_TOKEN_REUSED (401). Other families retain their state.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-006
+      - FR-125
+      - FR-130
+      - FR-158
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshCredential'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '401':
+        - REFRESH_INVALID
+        - REFRESH_TOKEN_REUSED
+        - SESSION_EXPIRED
+        - SESSION_REVOKED
+        - AUTHENTICATION_REQUIRED
+        '403':
+        - ACCESS_DENIED
+        - ACCOUNT_DISABLED
+  /auth/sign-out:
+    post:
+      tags:
+      - Sessions
+      operationId: signOutCurrentDevice
+      summary: Revoke the current session and device trust
+      description: Use a valid access bearer with an empty body, or the refresh body without Authorization.
+        Mixed credentials are rejected. An invalid bearer can be rejected before body processing.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-007
+      - FR-131
+      - FR-158
+      security:
+      - {}
+      - AccessBearer: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshCredential'
+      responses:
+        '204':
+          description: Committed sign-out.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        '401':
+        - AUTHENTICATION_REQUIRED
+        '403':
+        - ACCESS_DENIED
+        - ACCOUNT_DISABLED
+  /me/authorization:
+    get:
+      tags:
+      - Identity
+      operationId: getCurrentAuthorization
+      summary: Read the current system role
+      description: Requires a valid access session. Role is read from current backend state. Use it for navigation
+        and recheck after Admin access is denied.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-009
+      - FR-013
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentAuthorization'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /me/profile:
+    get:
+      tags: [Identity]
+      operationId: getCurrentProfile
+      summary: Read the current user's Personal Details
+      description: Requires a full access session and current account eligibility. Returns registered name,
+        Student ID, verified university email, current role, current channel membership and ownership, and
+        linked-provider flags. The Personal Details screen is read-only after activation.
+        Missing required registered values produce PROFILE_UNAVAILABLE.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-008, FR-009]
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          description: Current profile for the authenticated caller.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentProfile'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Profile503'
+  /admin/users:
+    get:
+      tags:
+      - Administration
+      operationId: listAdminUsers
+      summary: List verified registered accounts
+      description: Current ADMIN required. Includes verified ACTIVE and DISABLED accounts. Numeric ID ascending,
+        exclusive cursor, no total. Only limit and cursor are accepted once each. Search and alternate sorts
+        remain under review.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-104
+      - FR-109
+      security:
+      - AccessBearer: []
+      parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 25
+      - name: cursor
+        in: query
+        schema:
+          $ref: '#/components/schemas/UnsignedId'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectoryPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        '403':
+        - ACCESS_DENIED
+        - ACCOUNT_DISABLED
+        '503':
+        - AUTH_STATE_UNAVAILABLE
+        - DIRECTORY_UNAVAILABLE
+  /admin/users/{userId}:
+    get:
+      tags:
+      - Administration
+      operationId: getAdminUser
+      summary: Read verified registered account detail
+      description: Current ADMIN required. The detail scope matches the list. Missing and out-of-scope IDs
+        return USER_NOT_FOUND. The detail includes the authoritative roleVersion for the returned role.
+        Sensitive account metadata belongs in this protected detail projection.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-104
+      - FR-109
+      security:
+      - AccessBearer: []
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/UnsignedId'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectoryDetail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '404':
+        - USER_NOT_FOUND
+        '503':
+        - AUTH_STATE_UNAVAILABLE
+        - DIRECTORY_UNAVAILABLE
+  /me/linked-providers:
+    get:
+      tags:
+      - Identity
+      operationId: getLinkedProviders
+      summary: Read linked sign-in providers
+      description: Requires a current full session. Returns GOOGLE then APPLE with the caller's stored link
+        status. A stored Apple association can be displayed independently of Apple sign-in availability.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-008
+      - FR-167
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkedProviders'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Profile503'
+    post:
+      tags:
+      - Identity
+      operationId: linkProvider
+      summary: Link a verified Google identity to the current account
+      description: Requires configured Google verification, a current full session and fresh Google proof
+        for the same session's single-use LINK_PROVIDER challenge. A fresh proof for the same Google subject
+        returns its existing status. A Google subject owned by another account, or a different Google subject
+        when the caller already has Google linked, returns one generic conflict. A validated conflict consumes
+        the challenge. Successful linking preserves the user ID, role and membership. Apple linking is deferred.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: GOOGLE_ONLY
+      x-mvp-requirements:
+      - FR-167
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LinkProvider'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkedProviders'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED]
+        '401': [AUTHENTICATION_REQUIRED, AUTH_CHALLENGE_INVALID_OR_EXPIRED, AUTH_NONCE_MISMATCH, AUTH_PROVIDER_INVALID]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '409': [PROVIDER_LINK_CONFLICT]
+        '503': [AUTH_PROVIDER_UNAVAILABLE, AUTH_STATE_UNAVAILABLE]
+  /admin/users/{userId}/role:
+    put:
+      tags:
+      - Administration
+      operationId: changeUserRole
+      summary: Assign another user a role
+      description: Current ADMIN and an ACTIVE, university-email-verified target are required. Staff assignments
+        require a supported linked provider. Student promotions require channel membership and ownership to be
+        resolved, and role changes require pending requests to be resolved. A matching version and unchanged
+        role returns changed=false. Every actual change preserves a functioning Admin and commits the incremented
+        version, audit event and durable notification together.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-012
+      - FR-013
+      - FR-108
+      - FR-109
+      - FR-112
+      - FR-144
+      security:
+      - AccessBearer: []
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/UnsignedId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleAssignment'
+      responses:
+        '200':
+          description: Operation result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleAssignmentResult'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400':
+        - VALIDATION_FAILED
+        '401':
+        - AUTHENTICATION_REQUIRED
+        '403':
+        - ACCESS_DENIED
+        - ACCOUNT_DISABLED
+        - SELF_ROLE_CHANGE_FORBIDDEN
+        '404':
+        - USER_NOT_FOUND
+        '409':
+        - STALE_ROLE_VERSION
+        - TARGET_NOT_ELIGIBLE
+        - MEMBERSHIP_EXIT_REQUIRED
+        - PENDING_REQUESTS_REQUIRE_RESOLUTION
+        - LAST_ACTIVE_ADMIN
+        '503':
+        - AUTH_STATE_UNAVAILABLE
+        - ROLE_CHANGE_UNAVAILABLE
+  /me/role-requests:
+    get:
+      tags:
+      - Administration
+      operationId: listMyRoleRequests
+      summary: Read the signed-in account's role-request history
+      description: A full access session is required. The history remains available after promotion.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-010
+      - FR-085
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/RoleRequestCursor'
+      - $ref: '#/components/parameters/RoleRequestLimit'
+      responses:
+        '200':
+          $ref: '#/components/responses/RoleRequestPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED]
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '503': [AUTH_STATE_UNAVAILABLE, ROLE_REQUEST_UNAVAILABLE]
+    post:
+      tags:
+      - Administration
+      operationId: submitRoleRequest
+      summary: Submit a student promotion request
+      description: An ACTIVE, university-email-verified STUDENT with a full access session can request
+        SUB_MANAGEMENT or MANAGEMENT. Each requester may have one pending request. A repeat for the same
+        pending role returns the existing request. A different pending role conflicts. New requests
+        notify all currently eligible Admins through the durable inbox outbox. Submission leaves the current
+        role unchanged. Pending-request deduplication lasts until a decision commits.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-010
+      - FR-084
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleRequestSubmission'
+      responses:
+        '200':
+          description: A matching pending request already exists.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleRequestDetails'
+        '201':
+          description: The pending role request was created.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleRequestDetails'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED]
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '409': [ROLE_REQUEST_ALREADY_PENDING]
+        '503': [AUTH_STATE_UNAVAILABLE, ROLE_REQUEST_UNAVAILABLE]
+  /admin/role-requests:
+    get:
+      tags:
+      - Administration
+      operationId: listPendingRoleRequests
+      summary: Read the pending promotion request queue
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-011
+      security:
+      - AccessBearer: []
+      description: Current ADMIN required. The queue contains PENDING requests.
+      parameters:
+      - $ref: '#/components/parameters/RoleRequestCursor'
+      - $ref: '#/components/parameters/RoleRequestLimit'
+      responses:
+        '200':
+          $ref: '#/components/responses/RoleRequestPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED]
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '503': [AUTH_STATE_UNAVAILABLE, ROLE_REQUEST_UNAVAILABLE]
+  /admin/role-requests/{requestId}:
+    parameters:
+    - $ref: '#/components/parameters/RoleRequestId'
+    get:
+      tags:
+      - Administration
+      operationId: getAdminRoleRequest
+      summary: Read a promotion request and the applicant's current role
+      description: Current ADMIN required. Both pending and decided requests are available.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-011
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          $ref: '#/components/responses/RoleRequestDetails'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED]
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '404': [ROLE_REQUEST_NOT_FOUND]
+        '503': [AUTH_STATE_UNAVAILABLE, ROLE_REQUEST_UNAVAILABLE]
+  /admin/role-requests/{requestId}/decision:
+    parameters:
+    - $ref: '#/components/parameters/RoleRequestId'
+    post:
+      tags:
+      - Administration
+      operationId: decideRoleRequest
+      summary: Approve or reject a pending student promotion request
+      description: Current ADMIN required. Approval uses the requested role and the applicant's locked current role
+        version. It checks target eligibility, channel membership and ownership, other pending requests, and the
+        functioning Admin roster. A failed approval leaves the request pending. Rejection changes only the request
+        state. Each committed decision records an audit event and one durable requester notification. Approval also
+        records the audited role change in the same transaction.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-011
+      - FR-013
+      - FR-085
+      - FR-108
+      - FR-144
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleRequestDecision'
+      responses:
+        '200':
+          $ref: '#/components/responses/RoleRequestDetails'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED]
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED, SELF_ROLE_CHANGE_FORBIDDEN]
+        '404': [ROLE_REQUEST_NOT_FOUND, USER_NOT_FOUND]
+        '409':
+        - ROLE_REQUEST_ALREADY_DECIDED
+        - TARGET_NOT_ELIGIBLE
+        - MEMBERSHIP_EXIT_REQUIRED
+        - PENDING_REQUESTS_REQUIRE_RESOLUTION
+        - LAST_ACTIVE_ADMIN
+        - STALE_ROLE_VERSION
+        '503': [AUTH_STATE_UNAVAILABLE, ROLE_REQUEST_UNAVAILABLE, ROLE_CHANGE_UNAVAILABLE]
+  /admin/institutional-policy:
+    get:
+      tags:
+      - Administration
+      operationId: getInstitutionalPolicy
+      summary: Read the effective institutional registration policy
+      description: Requires a current Admin with a full access session. Returns the authoritative policy revision.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-157
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          $ref: '#/components/responses/InstitutionalPolicy'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '503': [AUTH_STATE_UNAVAILABLE, INSTITUTIONAL_POLICY_UNAVAILABLE]
+    put:
+      tags:
+      - Administration
+      operationId: replaceInstitutionalPolicy
+      summary: Replace the effective institutional registration policy
+      description: Requires a current Admin with a full access session. Send the current revision and the complete
+        new policy. A matching revision with the same normalized configuration returns the current policy without
+        advancing the revision or writing an audit event. A stale revision conflicts. A changed policy advances
+        the revision once and applies during pending and future registration and verification.
+        Existing ACTIVE accounts, verified university email addresses and existing sessions retain their
+        current state. The audit entry records the actor, policy and revision transition.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-157
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstitutionalPolicyReplacement'
+      responses:
+        '200':
+          $ref: '#/components/responses/InstitutionalPolicy'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+      x-error-codes:
+        '400': [VALIDATION_FAILED, INVALID_EMAIL_DOMAINS, INVALID_STUDENT_ID_PATTERN]
+        '401': [AUTHENTICATION_REQUIRED]
+        '403': [ACCESS_DENIED, ACCOUNT_DISABLED]
+        '409': [STALE_POLICY_REVISION]
+        '503': [AUTH_STATE_UNAVAILABLE, INSTITUTIONAL_POLICY_UNAVAILABLE]
+  /channels:
+    post:
+      tags:
+      - Channels and Membership
+      operationId: createChannel
+      summary: Create channel
+      description: Current STUDENT without a channel. Creation includes initial membership and ownership.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-014
+      - FR-015
+      - FR-016
+      - FR-017
+      - FR-018
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelCreate'
+      responses:
+        '201':
+          description: Created channel.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelDetails'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+    get:
+      tags:
+      - Channels and Membership
+      operationId: discoverChannels
+      summary: Search and list channels
+      description: Current full session. Includes empty channels.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-020
+      - FR-031
+      - FR-032
+      - FR-033
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelSearch'
+      - $ref: '#/components/parameters/ChannelCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Page of matching channels.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelListPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /channels/{channelId}:
+    get:
+      tags:
+      - Channels and Membership
+      operationId: getChannel
+      summary: Read channel details
+      description: Current full session. Owner identity is visible to a current member or ADMIN.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-020
+      - FR-031
+      - FR-032
+      - FR-033
+      - FR-139
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      responses:
+        '200':
+          description: Details and the caller's relationship to the channel.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelDetails'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /channels/{channelId}/members:
+    get:
+      tags:
+      - Channels and Membership
+      operationId: listChannelMembers
+      summary: Read channel roster
+      description: Current member of this channel or ADMIN. Returns public display names and user IDs.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-031
+      - FR-138
+      - FR-166
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      responses:
+        '200':
+          description: Current roster and version.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelRoster'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /channels/{channelId}/membership-requests:
+    post:
+      tags:
+      - Channels and Membership
+      operationId: submitChannelMembershipRequest
+      summary: Request to join or switch
+      description: Current STUDENT. The server verifies JOIN or SWITCH against current membership. If the target
+        is empty, acknowledge the ownership warning. A source owner with other members must nominate an eligible
+        current successor. A pending request for another target returns 409. A rejected or cancelled request permits
+        a new submission.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-021
+      - FR-025
+      - FR-027
+      - FR-028
+      - FR-138
+      - FR-139
+      - FR-080
+      - FR-154
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelMembershipSubmission'
+      responses:
+        '200':
+          description: Existing same-target pending request.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelMembershipRequest'
+        '201':
+          description: Created pending request.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelMembershipRequest'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+    get:
+      tags:
+      - Channels and Membership
+      operationId: listChannelMembershipRequests
+      summary: Review a channel's pending requests
+      description: Current owner if occupied, or current ADMIN if empty. Each item carries the approval context.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-022
+      - FR-110
+      - FR-154
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/ChannelCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Page of pending requests.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelMembershipRequestPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /me/membership-requests:
+    get:
+      tags:
+      - Channels and Membership
+      operationId: listOwnChannelMembershipRequests
+      summary: Read own membership request history
+      description: Current full session. Includes pending and terminal states and any successor nomination.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-021
+      - FR-025
+      - FR-027
+      - FR-028
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Page of the caller's requests.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelMembershipRequestPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /me/membership-requests/{requestId}:
+    delete:
+      tags:
+      - Channels and Membership
+      operationId: cancelChannelMembershipRequest
+      summary: Cancel own pending request
+      description: Current full session, requester only. An already decided request returns 409.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-021
+      - FR-025
+      - FR-027
+      - FR-028
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelMembershipRequestId'
+      responses:
+        '204':
+          description: Request cancelled and retained in history.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /channels/{channelId}/membership-requests/{requestId}/decision:
+    post:
+      tags:
+      - Channels and Membership
+      operationId: decideChannelMembershipRequest
+      summary: Approve or reject membership request
+      description: Current owner if occupied, or current ADMIN if empty. The request must target the path channel.
+        Successful first admission assigns ownership atomically. A switch revalidates and releases the source in
+        the approval transaction. A full channel or stale prerequisite returns 409 and the request stays pending.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-018
+      - FR-019
+      - FR-023
+      - FR-024
+      - FR-027
+      - FR-028
+      - FR-081
+      - FR-083
+      - FR-110
+      - FR-138
+      - FR-139
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/ChannelMembershipRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelMembershipDecision'
+      responses:
+        '200':
+          description: Committed decision.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelMembershipRequest'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+  /me/channel-membership/leave:
+    post:
+      tags:
+      - Channels and Membership
+      operationId: leaveChannel
+      summary: Leave own channel
+      description: Current STUDENT. Use the current channel and expected version. Supply an eligible successor when
+        the owner leaves other members behind.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-026
+      - FR-030
+      - FR-033
+      - FR-138
+      - FR-142
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelLeave'
+      responses:
+        '204':
+          description: Membership removed and succession committed when required.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+  /channels/{channelId}/members/{userId}/removal:
+    post:
+      tags:
+      - Channels and Membership
+      operationId: removeRegularChannelMember
+      summary: Remove a regular member
+      description: Current owner of the channel. Requires the current channel version.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-029
+      - FR-030
+      - FR-082
+      - FR-142
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/ChannelMemberUserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelVersionConfirmation'
+      responses:
+        '204':
+          description: Membership removed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+  /admin/channels:
+    get:
+      tags:
+      - Channels and Membership
+      operationId: listManagedChannels
+      summary: List managed channels and deletion prerequisites
+      description: Current ADMIN. Returns member, file, Trash and pending-request counts and the channel version.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-034
+      - FR-035
+      - FR-110
+      - FR-140
+      - FR-141
+      - FR-166
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelSearch'
+      - $ref: '#/components/parameters/ChannelCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Page of channels for administration.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminChannelPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /admin/channels/{channelId}:
+    patch:
+      tags:
+      - Channels and Membership
+      operationId: renameChannel
+      summary: Rename channel
+      description: Current ADMIN. Confirm with the current channel version.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-015
+      - FR-035
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelRename'
+      responses:
+        '204':
+          description: Channel renamed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+    delete:
+      tags:
+      - Channels and Membership
+      operationId: deleteChannel
+      summary: Delete an eligible channel
+      description: Current ADMIN. Confirm the version and pending count from the management list. The server rechecks
+        zero members and zero current or restore file references, then cancels and notifies affected pending applicants
+        in the deletion transaction.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-034
+      - FR-111
+      - FR-140
+      - FR-141
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - name: expectedVersion
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/RoleVersion'
+      - name: expectedPendingRequests
+        in: query
+        required: true
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+      responses:
+        '204':
+          description: Eligible channel deleted.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /admin/channels/{channelId}/owner-removal:
+    post:
+      tags:
+      - Channels and Membership
+      operationId: removeChannelOwner
+      summary: Exceptionally remove channel owner
+      description: Current ADMIN. Confirm the current owner and channel version. A successor is required when other
+        members remain.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements:
+      - FR-166
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChannelOwnerRemoval'
+      responses:
+        '204':
+          description: Owner removed and succession committed when required.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+  /channels/{channelId}/uploads:
+    post:
+      tags:
+      - Uploads
+      operationId: createUpload
+      summary: Create a private upload session
+      description: >-
+        Current channel member or staff with current cross-channel upload permission. A per-user Idempotency-Key replay of the same original metadata returns the existing session. The worker allocates the multipart upload after the intent commits.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-036, FR-045, FR-049, FR-145, FR-146]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/UploadIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUpload'
+      responses:
+        '201':
+          description: New durable session. Poll the Location while it is INITIATED.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Location:
+              description: Relative API URL for the upload session.
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '200':
+          description: The durable session for a matching prior request.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '413':
+          $ref: '#/components/responses/Http413'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /uploads/{uploadId}:
+    get:
+      tags:
+      - Uploads
+      operationId: getUpload
+      summary: Read an upload session
+      description: >-
+        Upload owner with a current full session. Includes the latest verified parts, refreshed against storage
+        when the owner can still upload and the session is active. Provider errors consume the two-second
+        status refresh interval.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-048, FR-050, FR-053, FR-148]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/UploadId'
+      responses:
+        '200':
+          description: Upload status and provider-confirmed parts.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /uploads/{uploadId}/parts/{partNumber}/authorization:
+    post:
+      tags:
+      - Uploads
+      operationId: authorizeUploadPart
+      summary: Authorize one multipart PUT
+      description: >-
+        Upload owner with current channel upload permission and an unexpired UPLOADING session. Use the signed
+        URL with PUT and the exact returned headers and byte count. URLs expire within 120 seconds and never
+        extend the upload session. A signing failure returns 503 and consumes the upload's two-second
+        signing cooldown. This request has no body.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-036, FR-049, FR-053]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/UploadId'
+      - $ref: '#/components/parameters/UploadPartNumber'
+      responses:
+        '200':
+          description: Private presigned URL for one exact part.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadPartAuthorization'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /uploads/{uploadId}/complete:
+    post:
+      tags:
+      - Uploads
+      operationId: completeUpload
+      summary: Request verification and publication
+      description: >-
+        Upload owner with current channel upload permission. Completion uses server-side ListParts, exact provider ETags and full safety verification. Poll Location for the result. If parts are missing or changed during finalization, status returns to UPLOADING with PARTS_INCOMPLETE. A completed owner receipt is reusable. This request has no body.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-041, FR-047, FR-048, FR-054, FR-055, FR-086, FR-147]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/UploadId'
+      responses:
+        '202':
+          description: Durable verification requested. The response contains no file identifier yet.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Location:
+              description: Relative API URL for the upload session.
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '200':
+          description: Previously committed publication, including the authoritative file ID.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /uploads/{uploadId}/cancel:
+    post:
+      tags:
+      - Uploads
+      operationId: cancelUpload
+      summary: Cancel an upload
+      description: >-
+        Upload owner with a current full session, including after channel membership ends. Cancellation may win while INITIATED or UPLOADING. VERIFYING has already acquired the completion transition. Repeated cancellation returns the same outcome. A successful response may show pending storage cleanup. This request has no body.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-051, FR-055]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/UploadId'
+      responses:
+        '200':
+          description: Cancellation is durable. cleanupPending remains true until remote cleanup is confirmed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /uploads/{uploadId}/retry:
+    post:
+      tags:
+      - Uploads
+      operationId: retryUpload
+      summary: Recover or resume an upload
+      description: >-
+        Upload owner with current channel upload permission for ongoing transfers. Recheck available parts or refresh the full session bound to pending verification. Terminal sessions report their existing result. When newSessionRequired is true, use a fresh idempotency key for a new attempt. This request has no body.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-052, FR-053, FR-148]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/UploadId'
+      responses:
+        '200':
+          description: Authoritative session and recoverability.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadDetail'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /me/uploads:
+    get:
+      tags:
+      - Uploads
+      operationId: listMyUploads
+      summary: List the current user's upload sessions
+      description: >-
+        Current full session. Returns only the authenticated user's receipts in ascending upload ID order. Fetch an individual session for the confirmed part list.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements: [FR-048, FR-050, FR-148]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/UploadCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Page of upload receipts.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /channels/{channelId}/files:
+    get:
+      tags:
+      - Files and Media
+      operationId: listChannelFiles
+      summary: List published channel files
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. Returns ACTIVE files with a completed B6 receipt. Supports
+        literal case-insensitive title search, category filtering and a stable file ID tie breaker.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-030
+      - FR-056
+      - FR-057
+      - FR-058
+      - FR-059
+      - FR-075
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/FileCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      - $ref: '#/components/parameters/FileSearch'
+      - $ref: '#/components/parameters/FileCategory'
+      - $ref: '#/components/parameters/FileSort'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FilePage'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}:
+    get:
+      tags:
+      - Files and Media
+      operationId: getFileMetadata
+      summary: Read published file metadata
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. Missing, inaccessible, unverified and non-ACTIVE files
+        return FILE_NOT_FOUND. The uploader ID is immutable.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-046
+      - FR-059
+      - FR-075
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '503':
+          $ref: '#/components/responses/File503'
+    delete:
+      tags:
+      - File Management and Trash
+      operationId: requestPermanentFileDeletion
+      summary: Request permanent file deletion
+      description: Requires a full session. Management and Admin can manage any published file. Students and Sub-Management
+        manage their own uploads with current channel access. Channel ownership alone grants no additional file
+        rights. Accepts ACTIVE and TRASHED files. DELETION_PENDING ends recovery and blocks channel deletion. An
+        authorized retry while pending returns 202. After storage confirmation and reconciliation the file returns
+        404.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-070
+      - FR-073
+      - FR-074
+      - FR-077
+      - FR-078
+      - FR-108
+      - FR-140
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '202':
+          description: Deletion intent persisted.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileDeletionRequest'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/view-grants:
+    post:
+      tags:
+      - Files and Media
+      operationId: createFileViewGrant
+      summary: Authorize private viewing
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. Returns a two-minute, object- and ETag-scoped GET grant.
+        Send the signed If-Match header. Video clients can add a single Range header. Newly issued grants require
+        current permissions.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-060
+      - FR-063
+      - FR-064
+      - FR-065
+      - FR-075
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileReadGrant'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/download-grants:
+    post:
+      tags:
+      - Files and Media
+      operationId: createFileDownloadGrant
+      summary: Authorize original file download
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. Returns a two-minute grant with the same signed headers
+        as viewing. The signed request asks for an attachment. Use the file metadata filename for export. The device
+        owns the exported copy.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-164
+      - FR-165
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileReadGrant'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/preview:
+    get:
+      tags:
+      - Files and Media
+      operationId: getFilePreview
+      summary: Read document preview capability
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. PDF_ORIGINAL uses the original PDF via a view grant.
+        PRESENTATION_FALLBACK uses the original PPT/PPTX with a compatible viewer or download. UNSUPPORTED includes
+        video, which uses the player.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-064
+      - FR-065
+      - FR-066
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FilePreview'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/video-progress:
+    get:
+      tags:
+      - Files and Media
+      operationId: getVideoProgress
+      summary: Read current-user video progress
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. Video only. Position is zero before the first save
+        and for completed playback. Progress is scoped to the current user and stable file ID.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-159
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VideoProgress'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '503':
+          $ref: '#/components/responses/File503'
+    put:
+      tags:
+      - Files and Media
+      operationId: putVideoProgress
+      summary: Save current-user video progress
+      description: Requires a full session and current channel access. Students require current membership. Sub-Management,
+        Management and Admin have cross-channel read rights. Video only. Negative positions and positions past a
+        known duration are rejected. A completed save persists a zero resume position.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-159
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VideoProgress'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VideoProgress'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/name:
+    patch:
+      tags:
+      - File Management and Trash
+      operationId: renameFile
+      summary: Rename an ACTIVE file
+      description: Requires a full session. Management and Admin can manage any published file. Students and Sub-Management
+        manage their own uploads with current channel access. Channel ownership alone grants no additional file
+        rights. Preserves the extension, file ID, original uploader and stored object. Allocates a numeric suffix
+        on conflict.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-046
+      - FR-067
+      - FR-078
+      - FR-108
+      - FR-147
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenameFile'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/move:
+    post:
+      tags:
+      - File Management and Trash
+      operationId: moveFile
+      summary: Move an ACTIVE file
+      description: Requires a full session as Management or Admin. Source and destination must remain valid. Applies
+        numeric suffixing at the destination and preserves the file ID, original uploader and object.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-046
+      - FR-068
+      - FR-102
+      - FR-103
+      - FR-108
+      - FR-147
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MoveFile'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/trash:
+    post:
+      tags:
+      - File Management and Trash
+      operationId: trashFile
+      summary: Move an ACTIVE file into Trash
+      description: Requires a full session. Management and Admin can manage any published file. Students and Sub-Management
+        manage their own uploads with current channel access. Channel ownership alone grants no additional file
+        rights. Starts the 30-day recovery window and retains the last channel and object. Authorized retries during
+        that window return the existing Trash entry.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-069
+      - FR-072
+      - FR-075
+      - FR-078
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /channels/{channelId}/trash:
+    get:
+      tags:
+      - File Management and Trash
+      operationId: listChannelTrash
+      summary: List manageable items in channel Trash
+      description: Requires a full session. Management and Admin can manage any published file. Students and Sub-Management
+        manage their own uploads with current channel access. Channel ownership alone grants no additional file
+        rights. Shows only unexpired, manageable Trash entries, newest Trash timestamp first.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-071
+      - FR-078
+      - FR-142
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/FileCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FilePage'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /files/{fileId}/restore:
+    post:
+      tags:
+      - File Management and Trash
+      operationId: restoreFile
+      summary: Restore a file from Trash
+      description: Requires a full session. Management and Admin can manage any published file. Students and Sub-Management
+        manage their own uploads with current channel access. Channel ownership alone grants no additional file
+        rights. Restores to the channel immediately before Trash if the object is available and the recovery window
+        remains open. Rechecks authorization after storage inspection and suffixes conflicting names.
+      x-delivery-status: IMPLEMENTED
+      x-operational-availability: ISOLATED_TEST_ONLY
+      x-mvp-requirements:
+      - FR-046
+      - FR-072
+      - FR-076
+      - FR-078
+      - FR-108
+      - FR-142
+      - FR-143
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: Authorized result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileMetadata'
+        '400':
+          $ref: '#/components/responses/File400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/File403'
+        '404':
+          $ref: '#/components/responses/File404'
+        '409':
+          $ref: '#/components/responses/File409'
+        '503':
+          $ref: '#/components/responses/File503'
+  /me/notifications:
+    get:
+      tags: [Notifications]
+      operationId: listMyNotifications
+      summary: List the current user's inbox
+      description: Requires a full session from a currently eligible account. Returns only the caller's visible
+        items, newest inbox ID first. Deleted items and items at or past 90 days are excluded. Newer inserts do
+        not shift subsequent pages.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-087, FR-089, FR-152]
+      security:
+      - AccessBearer: []
+      parameters:
+      - $ref: '#/components/parameters/NotificationCursor'
+      - $ref: '#/components/parameters/ChannelLimit'
+      responses:
+        '200':
+          description: Current inbox page.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPage'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Notification503'
+  /me/notifications/unread-count:
+    get:
+      tags: [Notifications]
+      operationId: countUnreadNotifications
+      summary: Get the current user's unread count
+      description: Counts the caller's current unread notifications in MySQL. Expired and manually deleted items are excluded.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-087, FR-152]
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          description: Authoritative unread count at the time of the query.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationBadge'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Notification503'
+  /me/notifications/{notificationId}:
+    parameters:
+    - $ref: '#/components/parameters/NotificationId'
+    patch:
+      tags: [Notifications]
+      operationId: markNotificationRead
+      summary: Mark one owned notification as read
+      description: 'Accepts read: true for an unexpired, undeleted item owned by the caller. Repeating the update preserves the original read timestamp.'
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-152]
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationReadInput'
+      responses:
+        '200':
+          description: Committed read state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationReadState'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Notification404'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Notification503'
+    delete:
+      tags: [Notifications]
+      operationId: deleteNotification
+      summary: Remove one owned notification from the inbox
+      description: Soft-deletes the caller's unexpired item. A repeat returns 204 while the owned tombstone is
+        within retention. The underlying resource and operational audit history are preserved.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-152]
+      security:
+      - AccessBearer: []
+      responses:
+        '204':
+          description: Removed from the inbox.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Notification404'
+        '503':
+          $ref: '#/components/responses/Notification503'
+  /me/notifications/mark-all-read:
+    post:
+      tags: [Notifications]
+      operationId: markAllNotificationsRead
+      summary: Mark all the caller's visible notifications as read
+      description: Updates the current user's visible unread rows in one transaction. A later committed delivery
+        is unread. Previously set read timestamps are preserved.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-152]
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          description: Number of changed items and authoritative unread count at the time of the transaction.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationMarkAll'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Notification503'
+  /me/notification-preferences:
+    get:
+      tags: [Notifications]
+      operationId: listMyNotificationPreferences
+      summary: Read the current user's four push preferences
+      description: Requires a current full session. Null represents an unset preference. All required inbox
+        delivery continues regardless of these values.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-153]
+      security:
+      - AccessBearer: []
+      responses:
+        '200':
+          description: Four category preferences.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPreferences'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Notification503'
+  /me/notification-preferences/{category}:
+    put:
+      tags: [Notifications]
+      operationId: setMyNotificationPreference
+      summary: Set one of the current user's push preferences
+      description: Sets the caller's explicit choice for one category. Other categories and inbox delivery are unaffected.
+        OS authorization and device delivery are separate.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-153]
+      security:
+      - AccessBearer: []
+      parameters:
+      - name: category
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NotificationCategory'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationPreferenceInput'
+      responses:
+        '200':
+          description: Committed category preference.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPreference'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Notification503'
+components:
+  parameters:
+    NotificationId:
+      name: notificationId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    NotificationCursor:
+      name: cursor
+      in: query
+      description: Exclusive inbox ID from nextCursor. Omit for the first page. The stored row may be deleted before the next page.
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    FileId:
+      name: fileId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    FileCursor:
+      name: cursor
+      in: query
+      description: Use nextCursor with the same channel and filters. An unavailable cursor returns FILE_CURSOR_STALE.
+        Restart pagination.
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    FileSearch:
+      name: q
+      in: query
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 240
+    FileCategory:
+      name: category
+      in: query
+      schema:
+        $ref: '#/components/schemas/UploadCategory'
+    FileSort:
+      name: sort
+      in: query
+      schema:
+        type: string
+        enum:
+        - NEWEST
+        - NAME
+        - SIZE
+        default: NEWEST
+    UploadId:
+      name: uploadId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    UploadIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: One key per distinct file selection. Reuse the key after an ambiguous response.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._~-]{1,100}$'
+    UploadPartNumber:
+      name: partNumber
+      in: path
+      required: true
+      description: One-based integer within the stored part plan.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 10000
+    UploadCursor:
+      name: cursor
+      in: query
+      description: Exclusive upload ID from the last page. Omit for the first page.
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    RoleRequestId:
+      name: requestId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    RoleRequestCursor:
+      name: cursor
+      in: query
+      description: Exclusive request ID. Omit for the first page. Use the returned nextCursor for later pages.
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    RoleRequestLimit:
+      name: limit
+      in: query
+      description: Maximum items in a page, in decimal digits without leading zeros.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    ChannelId:
+      name: channelId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    ChannelMembershipRequestId:
+      name: requestId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    ChannelMemberUserId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    ChannelCursor:
+      name: cursor
+      in: query
+      description: Exclusive channel or request ID. Omit for the first page.
+      schema:
+        $ref: '#/components/schemas/UnsignedId'
+    ChannelLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    ChannelSearch:
+      name: q
+      in: query
+      description: Trimmed, case-insensitive literal channel-name prefix.
+      schema:
+        type: string
+        maxLength: 120
+  securitySchemes:
+    AccessBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: B3 access-session JWT.
+    FlowBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: B3 restricted flow JWT limited to the current step.
+  headers:
+    NoStore:
+      schema:
+        type: string
+        const: no-store
+  responses:
+    Profile503:
+      description: PROFILE_UNAVAILABLE or AUTH_STATE_UNAVAILABLE. Required registered details or authoritative state are unavailable.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Notification404:
+      description: NOTIFICATION_NOT_FOUND. The item is absent, expired, belongs to another user, or is deleted on an operation that requires visibility.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Notification503:
+      description: NOTIFICATIONS_UNAVAILABLE or AUTH_STATE_UNAVAILABLE. The operation could not verify or persist current state.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http413:
+      description: Declared file length exceeds the applicable upload limit.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InstitutionalPolicy:
+      description: The effective institutional registration policy.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/InstitutionalPolicy'
+    RoleRequestDetails:
+      description: The role request with the applicant's current role.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RoleRequestDetails'
+    RoleRequestPage:
+      description: A page in ascending numeric request ID order. A null nextCursor marks the final page.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RoleRequestPage'
+    File400:
+      description: INVALID_REQUEST, INVALID_FILENAME, INVALID_VIDEO_POSITION or UNSUPPORTED_MEDIA.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    File403:
+      description: ACCESS_DENIED or FILE_ACCESS_DENIED. Requires a full session and current operation-specific rights.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    File404:
+      description: FILE_NOT_FOUND, CHANNEL_NOT_FOUND or OBJECT_UNAVAILABLE. Inaccessible files use FILE_NOT_FOUND.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    File409:
+      description: FILE_STATE_CONFLICT, FILE_CHANGED, FILE_CURSOR_STALE or NAME_CONFLICT.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    File503:
+      description: FILE_SERVICE_UNAVAILABLE. The feature is disabled or database, storage or signing state is unavailable.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http400:
+      description: Request validation or operation input failed.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http401:
+      description: Credential or current binding was rejected. See code for the operation-specific result.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http403:
+      description: Current authority, account or flow does not permit the operation.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http404:
+      description: Resource is missing or outside the current directory scope.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http409:
+      description: Current domain state conflicts with the operation.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http429:
+      description: OTP resend cooldown is active.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Http503:
+      description: Required authorization, provider, email or directory state is unavailable.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnsupportedMediaType:
+      description: Expected application/json for the request mapping. Framework-level errors are outside the
+        domain problem contract.
+  schemas:
+    CurrentProfile:
+      type: object
+      additionalProperties: false
+      required: [userId, firstName, lastName, studentId, universityEmail, role, membership, providers]
+      properties:
+        userId:
+          $ref: '#/components/schemas/UnsignedId'
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        studentId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        universityEmail:
+          type: string
+          format: email
+          maxLength: 254
+        role:
+          $ref: '#/components/schemas/Role'
+        membership:
+          anyOf:
+          - $ref: '#/components/schemas/CurrentProfileMembership'
+          - type: 'null'
+        providers:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/LinkedProviderItem'
+    CurrentProfileMembership:
+      type: object
+      additionalProperties: false
+      required: [channelId, channelName, owner]
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        channelName:
+          type: string
+        owner:
+          type: boolean
+    NotificationCategory:
+      type: string
+      enum: [CHANNEL_REQUESTS, ROLE_UPDATES, FILE_ACTIVITIES, GENERAL_ANNOUNCEMENTS]
+    NotificationDestination:
+      type: object
+      additionalProperties: false
+      required: [type, id]
+      description: Typed resource reference. Use the relevant authorized API to resolve the current destination.
+      properties:
+        type:
+          type: string
+          enum: [ROLE_REQUEST, USER, MEMBERSHIP_REQUEST, CHANNEL, FILE, UPLOAD]
+        id:
+          $ref: '#/components/schemas/UnsignedId'
+    NotificationItem:
+      type: object
+      additionalProperties: false
+      required: [notificationId, category, eventType, createdAt, read, readAt, destination]
+      properties:
+        notificationId:
+          $ref: '#/components/schemas/UnsignedId'
+        category:
+          $ref: '#/components/schemas/NotificationCategory'
+        eventType:
+          type: string
+          description: Typed business event used for the inbox label.
+        createdAt:
+          type: string
+          format: date-time
+        read:
+          type: boolean
+        readAt:
+          type: [string, 'null']
+          format: date-time
+        destination:
+          anyOf:
+          - $ref: '#/components/schemas/NotificationDestination'
+          - type: 'null'
+    NotificationPage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/NotificationItem'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    NotificationBadge:
+      type: object
+      additionalProperties: false
+      required: [unreadCount]
+      properties:
+        unreadCount:
+          type: integer
+          format: int64
+          minimum: 0
+    NotificationReadInput:
+      type: object
+      additionalProperties: false
+      required: [read]
+      properties:
+        read:
+          type: boolean
+          const: true
+    NotificationReadState:
+      type: object
+      additionalProperties: false
+      required: [notificationId, read, readAt]
+      properties:
+        notificationId:
+          $ref: '#/components/schemas/UnsignedId'
+        read:
+          type: boolean
+          const: true
+        readAt:
+          type: string
+          format: date-time
+    NotificationMarkAll:
+      type: object
+      additionalProperties: false
+      required: [updatedCount, unreadCount]
+      properties:
+        updatedCount:
+          type: integer
+          minimum: 0
+        unreadCount:
+          type: integer
+          format: int64
+          minimum: 0
+    NotificationPreferenceInput:
+      type: object
+      additionalProperties: false
+      required: [pushEnabled]
+      properties:
+        pushEnabled:
+          type: boolean
+    NotificationPreference:
+      type: object
+      additionalProperties: false
+      required: [category, pushEnabled]
+      properties:
+        category:
+          $ref: '#/components/schemas/NotificationCategory'
+        pushEnabled:
+          type: [boolean, 'null']
+          description: Null means the user has not set this category.
+    NotificationPreferences:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            $ref: '#/components/schemas/NotificationPreference'
+    FileMetadata:
+      type: object
+      additionalProperties: false
+      required:
+      - fileId
+      - channelId
+      - uploaderId
+      - filename
+      - category
+      - mimeType
+      - sizeBytes
+      - durationMs
+      - state
+      - createdAt
+      - updatedAt
+      - publishedAt
+      - trashedAt
+      - trashExpiresAt
+      properties:
+        fileId:
+          $ref: '#/components/schemas/UnsignedId'
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        uploaderId:
+          $ref: '#/components/schemas/UnsignedId'
+        filename:
+          type: string
+          maxLength: 255
+        category:
+          $ref: '#/components/schemas/UploadCategory'
+        mimeType:
+          type: string
+        sizeBytes:
+          type: integer
+          minimum: 1
+          maximum: 1000000000
+        durationMs:
+          type:
+          - integer
+          - 'null'
+          minimum: 0
+        state:
+          type: string
+          enum:
+          - ACTIVE
+          - TRASHED
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        publishedAt:
+          type: string
+          format: date-time
+        trashedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        trashExpiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    FilePage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/FileMetadata'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    FileReadGrant:
+      type: object
+      additionalProperties: false
+      required:
+      - url
+      - headers
+      - expiresAt
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Confidential, object-scoped presigned GET URL.
+        headers:
+          type: object
+          description: Required signed headers, including If-Match.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        expiresAt:
+          type: string
+          format: date-time
+    FilePreview:
+      type: object
+      additionalProperties: false
+      required:
+      - availability
+      properties:
+        availability:
+          type: string
+          enum:
+          - PDF_ORIGINAL
+          - PRESENTATION_FALLBACK
+          - UNSUPPORTED
+    VideoProgress:
+      type: object
+      additionalProperties: false
+      required:
+      - positionMs
+      - completed
+      properties:
+        positionMs:
+          type: integer
+          minimum: 0
+          maximum: 9223372036854775807
+        completed:
+          type: boolean
+    RenameFile:
+      type: object
+      additionalProperties: false
+      required:
+      - filename
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: Flat display name with the current extension.
+    MoveFile:
+      type: object
+      additionalProperties: false
+      required:
+      - destinationChannelId
+      properties:
+        destinationChannelId:
+          $ref: '#/components/schemas/UnsignedId'
+    FileDeletionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - state
+      properties:
+        state:
+          type: string
+          enum:
+          - DELETION_PENDING
+    CreateUpload:
+      type: object
+      additionalProperties: false
+      required: [filename, category, mimeType, sizeBytes]
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: Flat filename with a supported extension. Surrounding whitespace is stripped and Unicode is normalized.
+        category:
+          $ref: '#/components/schemas/UploadCategory'
+        mimeType:
+          type: string
+          enum: [application/pdf, application/vnd.ms-powerpoint, application/vnd.openxmlformats-officedocument.presentationml.presentation, video/mp4, video/quicktime]
+        sizeBytes:
+          type: integer
+          minimum: 1
+          maximum: 1000000000
+          description: Declared bytes. PDF limit is 100000000 and PPT/PPTX limit is 200000000.
+    UploadCategory:
+      type: string
+      enum: [PDF, PRESENTATION, VIDEO]
+    UploadSummary:
+      type: object
+      required: [uploadId, channelId, filename, category, mimeType, sizeBytes, partSizeBytes, partCount, state, expiresAt, completedAt, fileId, failureCode, cleanupPending, newSessionRequired]
+      properties:
+        uploadId:
+          $ref: '#/components/schemas/UnsignedId'
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        filename:
+          type: [string, 'null']
+          description: Display filename at upload or publication. Publication may assign a numeric suffix.
+            A completed receipt returns null after a file lifecycle or metadata change. Use authorized file metadata
+            to retrieve the current name.
+        category:
+          $ref: '#/components/schemas/UploadCategory'
+        mimeType:
+          type: string
+        sizeBytes:
+          type: integer
+          minimum: 1
+        partSizeBytes:
+          type: integer
+          minimum: 5242880
+          description: Every non-final part has this byte count. The final part uses the remaining bytes.
+        partCount:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        state:
+          type: string
+          enum: [INITIATED, UPLOADING, VERIFYING, COMPLETED, CANCELLED, FAILED]
+        expiresAt:
+          type: string
+          format: date-time
+          description: The fixed expiry is 24 hours after creation.
+        completedAt:
+          type: [string, 'null']
+          format: date-time
+        fileId:
+          description: Present when publication committed.
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+        failureCode:
+          type: [string, 'null']
+          enum: [null, PARTS_INCOMPLETE, REMOTE_UPLOAD_LOST, EXPIRED, CONTENT_REJECTED, OBJECT_MISMATCH, UPLOAD_PERMISSION_LOST, AUTHORIZATION_REQUIRED, VERIFICATION_UNAVAILABLE, STORAGE_UNAVAILABLE]
+        cleanupPending:
+          type: boolean
+          description: The terminal session still has unresolved remote storage.
+        newSessionRequired:
+          type: boolean
+          description: The terminal session can no longer accept parts or publish.
+    UploadDetail:
+      type: object
+      required: [session, confirmedParts]
+      properties:
+        session:
+          $ref: '#/components/schemas/UploadSummary'
+        confirmedParts:
+          type: array
+          description: The most recent successful authoritative provider snapshot. An in-flight PUT may appear on a later GET.
+          items:
+            type: object
+            required: [partNumber, sizeBytes]
+            properties:
+              partNumber:
+                type: integer
+                minimum: 1
+              sizeBytes:
+                type: integer
+                minimum: 1
+    UploadPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UploadSummary'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    UploadPartAuthorization:
+      type: object
+      required: [url, headers, expiresAt]
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Short-lived PUT bearer credential. Keep out of persistent logs and telemetry.
+        headers:
+          type: object
+          description: Send the exact signed header values, including Content-Length.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        expiresAt:
+          type: string
+          format: date-time
+    ChannelMembershipCount:
+      type: object
+      additionalProperties: false
+      required:
+      - memberCount
+      - capacity
+      - displayCount
+      properties:
+        memberCount:
+          type: integer
+          minimum: 0
+          maximum: 6
+        capacity:
+          const: 6
+        displayCount:
+          type: string
+          pattern: ^[0-6]/6$
+    ChannelPreview:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - name
+      - membership
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        membership:
+          $ref: '#/components/schemas/ChannelMembershipCount'
+    ChannelDetails:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - name
+      - membership
+      - ownerUserId
+      - version
+      - member
+      - mayBecomeOwner
+      - pendingRequestId
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        membership:
+          $ref: '#/components/schemas/ChannelMembershipCount'
+        ownerUserId:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+        version:
+          $ref: '#/components/schemas/RoleVersion'
+        member:
+          type: boolean
+        mayBecomeOwner:
+          type: boolean
+        pendingRequestId:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    ChannelMember:
+      type: object
+      additionalProperties: false
+      required:
+      - userId
+      - firstName
+      - lastName
+      properties:
+        userId:
+          $ref: '#/components/schemas/UnsignedId'
+        firstName:
+          anyOf:
+          - type: string
+          - type: 'null'
+        lastName:
+          anyOf:
+          - type: string
+          - type: 'null'
+    ChannelRoster:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - ownerUserId
+      - version
+      - members
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        ownerUserId:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+        version:
+          $ref: '#/components/schemas/RoleVersion'
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChannelMember'
+          maxItems: 6
+    ChannelMembershipRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - requestId
+      - requesterUserId
+      - requesterFirstName
+      - requesterLastName
+      - sourceChannelId
+      - targetChannelId
+      - targetName
+      - targetMembership
+      - type
+      - status
+      - requestedAt
+      - decidedAt
+      - successorUserId
+      properties:
+        requestId:
+          $ref: '#/components/schemas/UnsignedId'
+        requesterUserId:
+          $ref: '#/components/schemas/UnsignedId'
+        requesterFirstName:
+          anyOf:
+          - type: string
+          - type: 'null'
+        requesterLastName:
+          anyOf:
+          - type: string
+          - type: 'null'
+        sourceChannelId:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+        targetChannelId:
+          $ref: '#/components/schemas/UnsignedId'
+        targetName:
+          anyOf:
+          - type: string
+            minLength: 1
+            maxLength: 120
+          - type: 'null'
+        targetMembership:
+          anyOf:
+          - $ref: '#/components/schemas/ChannelMembershipCount'
+          - type: 'null'
+        type:
+          type: string
+          enum:
+          - JOIN
+          - SWITCH
+        status:
+          type: string
+          enum:
+          - PENDING
+          - APPROVED
+          - REJECTED
+          - CANCELLED
+        requestedAt:
+          type: string
+          format: date-time
+        decidedAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        successorUserId:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+          description: Visible to the requester in submission and own history.
+    AdminChannel:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - name
+      - membership
+      - ownerUserId
+      - version
+      - activeFiles
+      - trashedFiles
+      - otherFileReferences
+      - pendingRequests
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        membership:
+          $ref: '#/components/schemas/ChannelMembershipCount'
+        ownerUserId:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+        version:
+          $ref: '#/components/schemas/RoleVersion'
+        activeFiles:
+          type: integer
+          minimum: 0
+        trashedFiles:
+          type: integer
+          minimum: 0
+        otherFileReferences:
+          type: integer
+          minimum: 0
+        pendingRequests:
+          type: integer
+          minimum: 0
+    ChannelListPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChannelPreview'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    ChannelMembershipRequestPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChannelMembershipRequest'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    AdminChannelPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminChannel'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    ChannelCreate:
+      type: object
+      additionalProperties: false
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+    ChannelMembershipSubmission:
+      type: object
+      additionalProperties: false
+      required:
+      - type
+      properties:
+        type:
+          type: string
+          enum:
+          - JOIN
+          - SWITCH
+        acknowledgedEmpty:
+          type: boolean
+          default: false
+        successorUserId:
+          $ref: '#/components/schemas/UnsignedId'
+    ChannelMembershipDecision:
+      type: object
+      additionalProperties: false
+      required:
+      - decision
+      properties:
+        decision:
+          type: string
+          enum:
+          - APPROVE
+          - REJECT
+    ChannelLeave:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - expectedVersion
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        expectedVersion:
+          $ref: '#/components/schemas/RoleVersion'
+        successorUserId:
+          $ref: '#/components/schemas/UnsignedId'
+    ChannelVersionConfirmation:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedVersion
+      properties:
+        expectedVersion:
+          $ref: '#/components/schemas/RoleVersion'
+    ChannelRename:
+      type: object
+      additionalProperties: false
+      required:
+      - name
+      - expectedVersion
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        expectedVersion:
+          $ref: '#/components/schemas/RoleVersion'
+    ChannelOwnerRemoval:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedOwnerUserId
+      - expectedVersion
+      properties:
+        expectedOwnerUserId:
+          $ref: '#/components/schemas/UnsignedId'
+        expectedVersion:
+          $ref: '#/components/schemas/RoleVersion'
+        successorUserId:
+          $ref: '#/components/schemas/UnsignedId'
+    ChallengeRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - provider
+      properties:
+        provider:
+          type: string
+          enum:
+          - GOOGLE
+          - APPLE
+        purpose:
+          type: string
+          enum:
+          - SIGN_IN
+          - LINK_PROVIDER
+          default: SIGN_IN
+    ProviderChallenge:
+      type: object
+      additionalProperties: false
+      required:
+      - challengeId
+      - nonce
+      - expiresAt
+      properties:
+        challengeId:
+          type: string
+        nonce:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    ProviderExchangeRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - provider
+      - challengeId
+      - idToken
+      properties:
+        provider:
+          type: string
+          enum:
+          - GOOGLE
+          - APPLE
+        challengeId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        idToken:
+          type: string
+          minLength: 1
+          maxLength: 16384
+    RestrictedFlow:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - accountStatus
+      - nextAction
+      - flowToken
+      - expiresInSeconds
+      properties:
+        status:
+          type: string
+          enum:
+          - ONBOARDING_REQUIRED
+          - DEVICE_VERIFICATION_REQUIRED
+        accountStatus:
+          type: string
+          enum:
+          - PENDING_PROFILE
+          - PENDING_EMAIL_VERIFICATION
+          - ACTIVE
+        nextAction:
+          type: string
+          enum:
+          - PROFILE_REQUIRED
+          - EMAIL_REQUIRED
+          - DEVICE_PROOF_REQUIRED
+        flowToken:
+          type: string
+        expiresInSeconds:
+          type: integer
+          const: 900
+    Profile:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        studentId:
+          type: string
+          minLength: 1
+          maxLength: 64
+    UpdateProfile:
+      type: object
+      additionalProperties: false
+      required:
+      - firstName
+      - lastName
+      - studentId
+      properties:
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        studentId:
+          type: string
+          minLength: 1
+          maxLength: 64
+    OnboardingProgress:
+      type: object
+      additionalProperties: false
+      required:
+      - accountStatus
+      - nextAction
+      - profile
+      properties:
+        accountStatus:
+          type: string
+          enum:
+          - PENDING_PROFILE
+          - PENDING_EMAIL_VERIFICATION
+        nextAction:
+          type: string
+          enum:
+          - PROFILE_REQUIRED
+          - EMAIL_REQUIRED
+          - EMAIL_VERIFICATION_REQUIRED
+        profile:
+          $ref: '#/components/schemas/Profile'
+        universityEmailMasked:
+          type: string
+    EmailChallengeRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - email
+      properties:
+        email:
+          type: string
+          minLength: 1
+          maxLength: 254
+    EmailChallenge:
+      type: object
+      additionalProperties: false
+      required:
+      - challengeId
+      - maskedEmail
+      - expiresInSeconds
+      - resendAfterSeconds
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/UnsignedId'
+        maskedEmail:
+          type: string
+        expiresInSeconds:
+          type: integer
+          const: 600
+        resendAfterSeconds:
+          type: integer
+          const: 60
+    VerifyEmail:
+      type: object
+      additionalProperties: false
+      required:
+      - challengeId
+      - code
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/UnsignedId'
+        code:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Submit the issued six decimal digits. Invalid values are handled by the OTP verifier.
+    VerifiedEmail:
+      type: object
+      additionalProperties: false
+      required:
+      - accountStatus
+      - emailVerified
+      - nextAction
+      properties:
+        accountStatus:
+          type: string
+          const: ACTIVE
+        emailVerified:
+          type: boolean
+          const: true
+        nextAction:
+          type: string
+          const: DEVICE_KEY_REGISTRATION_REQUIRED
+    DeviceHandle:
+      type: string
+      pattern: ^d_[A-Za-z0-9_-]{43}$
+    EnrollmentId:
+      type: string
+      pattern: ^e_[1-9][0-9]{0,19}$
+    ProofId:
+      type: string
+      pattern: ^p_[1-9][0-9]{0,19}$
+    StartDevice:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        deviceId:
+          $ref: '#/components/schemas/DeviceHandle'
+    EnrollmentRequired:
+      type: object
+      additionalProperties: false
+      required:
+      - challengeId
+      - nextAction
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/EnrollmentId'
+        nextAction:
+          type: string
+          const: DEVICE_KEY_REGISTRATION_REQUIRED
+    DeviceOtpRequired:
+      type: object
+      additionalProperties: false
+      required:
+      - challengeId
+      - nextAction
+      - maskedEmail
+      - otpExpiresInSeconds
+      - resendAfterSeconds
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/EnrollmentId'
+        nextAction:
+          type: string
+          const: DEVICE_OTP_REQUIRED
+        maskedEmail:
+          type: string
+        otpExpiresInSeconds:
+          type: integer
+          const: 600
+        resendAfterSeconds:
+          type: integer
+          const: 60
+    DeviceProofChallenge:
+      type: object
+      additionalProperties: false
+      required:
+      - challengeId
+      - nextAction
+      - payloadToSign
+      - expiresAt
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/ProofId'
+        nextAction:
+          type: string
+          const: DEVICE_PROOF_REQUIRED
+        payloadToSign:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    DeviceChallenge:
+      oneOf:
+      - $ref: '#/components/schemas/EnrollmentRequired'
+      - $ref: '#/components/schemas/DeviceOtpRequired'
+      - $ref: '#/components/schemas/DeviceProofChallenge'
+    VerifyDeviceOtp:
+      type: object
+      additionalProperties: false
+      required:
+      - code
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Submit the issued six decimal digits. Invalid values are handled by the OTP verifier.
+    EnrollmentReady:
+      type: object
+      additionalProperties: false
+      required:
+      - nextAction
+      properties:
+        nextAction:
+          type: string
+          const: DEVICE_KEY_REGISTRATION_REQUIRED
+    P256PublicJwk:
+      type: object
+      additionalProperties: false
+      required:
+      - kty
+      - crv
+      - x
+      - y
+      properties:
+        kty:
+          type: string
+          const: EC
+        crv:
+          type: string
+          const: P-256
+        x:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{43}$
+        y:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{43}$
+    RegisterDeviceKey:
+      type: object
+      additionalProperties: false
+      required:
+      - publicKeyJwk
+      properties:
+        publicKeyJwk:
+          $ref: '#/components/schemas/P256PublicJwk'
+        deviceDescription:
+          type: string
+          maxLength: 160
+          description: Accepted for compatibility and discarded.
+    VerifyDeviceProof:
+      type: object
+      additionalProperties: false
+      required:
+      - signature
+      properties:
+        signature:
+          type: string
+          minLength: 1
+          maxLength: 96
+          description: Base64url-encoded DER SHA256withECDSA signature.
+    RefreshCredential:
+      type: object
+      additionalProperties: false
+      required:
+      - refreshToken
+      properties:
+        refreshToken:
+          type: string
+          description: Opaque 32-byte credential encoded as unpadded base64url.
+    Session:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - accountStatus
+      - nextAction
+      - deviceId
+      - accessToken
+      - expiresInSeconds
+      - refreshToken
+      - refreshExpiresAt
+      properties:
+        status:
+          type: string
+          const: AUTHENTICATED
+        accountStatus:
+          type: string
+          const: ACTIVE
+        nextAction:
+          type: string
+          const: READY
+        deviceId:
+          $ref: '#/components/schemas/DeviceHandle'
+        accessToken:
+          type: string
+        expiresInSeconds:
+          type: integer
+          const: 1200
+        refreshToken:
+          type: string
+        refreshExpiresAt:
+          type: string
+          format: date-time
+    UnsignedId:
+      type: string
+      pattern: ^[1-9][0-9]{0,19}$
+      description: Positive decimal identifier at most 18446744073709551615.
+    Role:
+      type: string
+      enum:
+      - STUDENT
+      - SUB_MANAGEMENT
+      - MANAGEMENT
+      - ADMIN
+    CurrentAuthorization:
+      type: object
+      additionalProperties: false
+      required:
+      - userId
+      - role
+      properties:
+        userId:
+          $ref: '#/components/schemas/UnsignedId'
+        role:
+          $ref: '#/components/schemas/Role'
+    Problem:
+      type: object
+      additionalProperties: false
+      required:
+      - type
+      - title
+      - status
+      - code
+      - traceId
+      properties:
+        type:
+          type: string
+          const: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        code:
+          type: string
+        traceId:
+          type: string
+          format: uuid
+    LinkedProviders:
+      $ref: '#/components/schemas/LinkedProvidersResponse'
+    LinkProvider:
+      $ref: '#/components/schemas/LinkProviderRequest'
+    RoleVersion:
+      type: string
+      pattern: ^(0|[1-9][0-9]{0,19})$
+      description: Unsigned decimal version at most 18446744073709551615.
+    StudentIdPolicyPattern:
+      type: string
+      minLength: 1
+      maxLength: 512
+      description: A Student ID expression. Updates use the bounded literal and character-class grammar
+        from the initial policy validator. Registration validates a full match.
+    InstitutionalEmailDomains:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      description: Exact domain allowlist. The server trims and lowercases domains and rejects normalized duplicates.
+      items:
+        type: string
+    InstitutionalPolicy:
+      type: object
+      additionalProperties: false
+      required: [revision, studentIdPattern, allowedEmailDomains, updatedAt]
+      properties:
+        revision:
+          $ref: '#/components/schemas/RoleVersion'
+        studentIdPattern:
+          $ref: '#/components/schemas/StudentIdPolicyPattern'
+        allowedEmailDomains:
+          $ref: '#/components/schemas/InstitutionalEmailDomains'
+        updatedAt:
+          type: string
+          format: date-time
+    InstitutionalPolicyReplacement:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, studentIdPattern, allowedEmailDomains]
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/RoleVersion'
+        studentIdPattern:
+          $ref: '#/components/schemas/StudentIdPolicyPattern'
+        allowedEmailDomains:
+          $ref: '#/components/schemas/InstitutionalEmailDomains'
+    RequestableRole:
+      type: string
+      enum: [SUB_MANAGEMENT, MANAGEMENT]
+    RoleRequestSubmission:
+      type: object
+      additionalProperties: false
+      required: [requestedRole]
+      properties:
+        requestedRole:
+          $ref: '#/components/schemas/RequestableRole'
+    RoleRequestDecision:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [APPROVE, REJECT]
+    RoleRequestDetails:
+      type: object
+      additionalProperties: false
+      required: [requestId, requesterUserId, currentRole, roleVersion, requestedRole, status, createdAt, decidedAt]
+      properties:
+        requestId:
+          $ref: '#/components/schemas/UnsignedId'
+        requesterUserId:
+          $ref: '#/components/schemas/UnsignedId'
+        currentRole:
+          $ref: '#/components/schemas/Role'
+        roleVersion:
+          $ref: '#/components/schemas/RoleVersion'
+        requestedRole:
+          $ref: '#/components/schemas/RequestableRole'
+        status:
+          type: string
+          enum: [PENDING, APPROVED, REJECTED]
+        createdAt:
+          type: string
+          format: date-time
+        decidedAt:
+          type: [string, 'null']
+          format: date-time
+    RoleRequestPage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/RoleRequestDetails'
+        nextCursor:
+          oneOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    RoleAssignment:
+      type: object
+      additionalProperties: false
+      required:
+      - targetRole
+      - expectedRoleVersion
+      properties:
+        targetRole:
+          $ref: '#/components/schemas/Role'
+        expectedRoleVersion:
+          $ref: '#/components/schemas/RoleVersion'
+    RoleAssignmentResult:
+      type: object
+      additionalProperties: false
+      required:
+      - userId
+      - previousRole
+      - role
+      - roleVersion
+      - changed
+      properties:
+        userId:
+          $ref: '#/components/schemas/UnsignedId'
+        previousRole:
+          $ref: '#/components/schemas/Role'
+        role:
+          $ref: '#/components/schemas/Role'
+        roleVersion:
+          $ref: '#/components/schemas/RoleVersion'
+        changed:
+          type: boolean
+    DirectorySummary:
+      type: object
+      additionalProperties: false
+      required:
+      - userId
+      - firstName
+      - lastName
+      - role
+      - accountStatus
+      properties:
+        userId:
+          $ref: '#/components/schemas/UnsignedId'
+        firstName:
+          type:
+          - string
+          - 'null'
+        lastName:
+          type:
+          - string
+          - 'null'
+        role:
+          $ref: '#/components/schemas/Role'
+        accountStatus:
+          type: string
+          enum:
+          - ACTIVE
+          - DISABLED
+    DirectoryChannel:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - name
+      properties:
+        channelId:
+          $ref: '#/components/schemas/UnsignedId'
+        name:
+          type: string
+    DirectoryDetail:
+      type: object
+      additionalProperties: false
+      required:
+      - userId
+      - firstName
+      - lastName
+      - role
+      - roleVersion
+      - accountStatus
+      - studentId
+      - universityEmail
+      - channel
+      properties:
+        userId:
+          $ref: '#/components/schemas/UnsignedId'
+        firstName:
+          type:
+          - string
+          - 'null'
+        lastName:
+          type:
+          - string
+          - 'null'
+        role:
+          $ref: '#/components/schemas/Role'
+        roleVersion:
+          $ref: '#/components/schemas/RoleVersion'
+        accountStatus:
+          type: string
+          enum:
+          - ACTIVE
+          - DISABLED
+        studentId:
+          type:
+          - string
+          - 'null'
+        universityEmail:
+          type:
+          - string
+          - 'null'
+        channel:
+          oneOf:
+          - $ref: '#/components/schemas/DirectoryChannel'
+          - type: 'null'
+    DirectoryPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DirectorySummary'
+          maxItems: 100
+        nextCursor:
+          oneOf:
+          - $ref: '#/components/schemas/UnsignedId'
+          - type: 'null'
+    Provider:
+      type: string
+      enum:
+      - GOOGLE
+      - APPLE
+    GoogleProviderExchangeRequest:
+      type: object
+      properties:
+        provider:
+          type: string
+          const: GOOGLE
+        challengeId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        idToken:
+          type: string
+          description: Google ID token containing expected audience and nonce as supported by chosen SDK.
+          minLength: 1
+          maxLength: 16384
+      additionalProperties: false
+      required:
+      - provider
+      - challengeId
+      - idToken
+    AppleNativeProviderExchangeRequest:
+      type: object
+      properties:
+        provider:
+          type: string
+          const: APPLE
+        challengeId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        idToken:
+          type: string
+          description: Apple identity JWT; expected nonce/iss/aud/exp are verified server-side.
+          minLength: 1
+        authorizationCode:
+          type: string
+          description: Apple one-time code for server-side verification/exchange where required.
+          minLength: 1
+      additionalProperties: false
+      required:
+      - provider
+      - challengeId
+      - idToken
+      - authorizationCode
+      description: Deferred Apple-native design for future review. Android browser callback and server-to-app
+        handoff remain open design items.
+    LinkedProviderItem:
+      type: object
+      properties:
+        provider:
+          $ref: '#/components/schemas/Provider'
+        linked:
+          type: boolean
+      additionalProperties: false
+      required:
+      - provider
+      - linked
+    LinkedProvidersResponse:
+      type: object
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/LinkedProviderItem'
+          minItems: 2
+          maxItems: 2
+          description: Return one item each for GOOGLE and APPLE; account ID/role must not change on linking.
+      additionalProperties: false
+      required:
+      - providers
+    LinkProviderRequest:
+      description: Google ownership proof for a LINK_PROVIDER challenge bound to the current ACTIVE session.
+      $ref: '#/components/schemas/GoogleProviderExchangeRequest'

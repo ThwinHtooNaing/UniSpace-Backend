@@ -1,5 +1,11 @@
 package com.unispace.infrastructure.outbox;
 
+import com.unispace.administration.application.InitialPolicySeedService;
+import com.unispace.administration.application.InitialPolicySeedService.Result;
+import com.unispace.administration.application.InstitutionalRegistrationPolicy;
+import com.unispace.administration.application.PolicySeedApprovalAuthority;
+import com.unispace.administration.application.PolicySeedApprovalAuthority.Operator;
+import com.unispace.administration.persistence.InitialPolicySeedStore;
 import com.unispace.audit.application.AuditWriter;
 import com.unispace.audit.application.AuditWriter.Action;
 import com.unispace.notification.application.InboxDelivery;
@@ -11,6 +17,7 @@ import com.unispace.notification.persistence.JdbcInboxDelivery;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -24,6 +31,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -31,9 +39,12 @@ import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -43,6 +54,11 @@ import org.testcontainers.mysql.MySQLContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @ActiveProfiles("test")
@@ -63,6 +79,12 @@ class AdministrationPersistenceTests {
     @Autowired InboxDelivery inbox;
     @Autowired PlatformTransactionManager transactions;
     @Autowired AtomicBoolean failAfterWrite;
+    @Autowired InitialPolicySeedService policySeed;
+    @Autowired InstitutionalRegistrationPolicy policyReader;
+    @MockitoBean PolicySeedApprovalAuthority approval;
+    @MockitoSpyBean InitialPolicySeedStore policyStore;
+    private static final String SAMPLE_PATTERN = "^R[0-9]{3,5}$";
+    private static final String CHANGE = "test/approval-1";
     TransactionTemplate transaction;
 
     @DynamicPropertySource
@@ -96,12 +118,113 @@ class AdministrationPersistenceTests {
         db.update("DELETE FROM notifications");
         db.update("DELETE FROM outbox_events");
         db.update("DELETE FROM audit_events");
+        db.update("DELETE FROM institutional_policies");
+        db.update("UPDATE administration_guard SET policy_seed_operation_id=NULL,policy_seeded_at=NULL");
         db.update("DELETE FROM users");
         db.update("""
                 INSERT INTO users (id,first_name,role,status,email_verified_at,created_at,updated_at)
                 VALUES (1,'Original','ADMIN','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
                        (2,'Recipient','STUDENT','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                 """);
+    }
+
+    @Test
+    void policySeedFailsClosedWithoutAuthorityOrApproval() {
+        var operation = UUID.randomUUID();
+        var missing = new InitialPolicySeedService(
+                new StaticListableBeanFactory().getBeanProvider(PolicySeedApprovalAuthority.class),
+                policyStore, audit, transactions);
+        assertThatThrownBy(() -> missing.seed(operation, CHANGE, SAMPLE_PATTERN)).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isInstanceOf(SecurityException.class);
+        when(approval.authorizeInitialPolicySeed(eq(operation), eq(CHANGE), anyString()))
+                .thenReturn(Optional.of(new Operator("deployment.example", "")));
+        assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isInstanceOf(SecurityException.class);
+        assertThat(policyReader.current()).isEmpty();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM audit_events", Integer.class)).isZero();
+    }
+
+    @Test
+    void rejectsMissingInputsAndUnsafePatternsBeforeConsultingApproval() {
+        var operation = UUID.randomUUID();
+        for (String pattern : List.of("", "(A+)+", "[0-9]{4,}", "[0-9]{65}", "[z-a]", "A{1,3}B{1,3}")) {
+            assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, pattern))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> policySeed.seed(null, CHANGE, SAMPLE_PATTERN))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> policySeed.seed(operation, "", SAMPLE_PATTERN))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(approval);
+    }
+
+    @Test
+    void auditedSeedIsAvailableToOnboardingAndReplaysOnlyTheSameApproval() {
+        var operation = UUID.randomUUID();
+        approve(operation);
+        assertThat(policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isEqualTo(Result.SEEDED);
+        assertThat(policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isEqualTo(Result.ALREADY_RECORDED);
+        var rules = policyReader.current().orElseThrow();
+        assertThat(rules.emailDomains()).containsExactly("rsu.ac.th");
+        assertThat(rules.studentIdPattern().matcher("R1234").matches()).isTrue();
+        assertThat(rules.studentIdPattern().matcher("R12").matches()).isFalse();
+        assertThat(db.queryForMap("""
+                SELECT actor_user_id,action,correlation_id,details->>'$.operatorIssuer' operator_issuer,
+                       details->>'$.operatorSubject' operator_subject,details->>'$.changeReference' change_reference
+                FROM audit_events
+                """)).containsEntry("actor_user_id", null).containsEntry("action", "INITIAL_POLICY_SEEDED")
+                .containsEntry("correlation_id", operation.toString()).containsEntry("operator_issuer", "deployment.example")
+                .containsEntry("operator_subject", "operator-fixture").containsEntry("change_reference", CHANGE);
+        assertThat(db.queryForObject("SELECT updated_by_user_id FROM institutional_policies", Long.class)).isNull();
+        assertThat(db.queryForObject("SELECT BIN_TO_UUID(policy_seed_operation_id) FROM administration_guard",
+                String.class)).isEqualTo(operation.toString());
+        assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, "R[0-9]{3}")).isInstanceOf(IllegalStateException.class);
+        when(approval.authorizeInitialPolicySeed(eq(operation), eq(CHANGE), anyString()))
+                .thenReturn(Optional.of(new Operator("deployment.example", "OPERATOR-FIXTURE")));
+        assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isInstanceOf(IllegalStateException.class);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM institutional_policies", Integer.class)).isOne();
+    }
+
+    @Test
+    void approvedExistingPolicyIsPreservedAndConflictsRequireReview() {
+        var operation = UUID.randomUUID();
+        approve(operation);
+        db.update("""
+                INSERT INTO institutional_policies(student_id_pattern,allowed_email_domains,revision,updated_by_user_id,updated_at)
+                VALUES (?,JSON_ARRAY('rsu.ac.th'),5,1,UTC_TIMESTAMP(6))
+                """, SAMPLE_PATTERN);
+        assertThat(policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isEqualTo(Result.EXISTING_APPROVED_POLICY);
+        db.update("UPDATE institutional_policies SET allowed_email_domains=JSON_ARRAY('example.invalid')");
+        assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, SAMPLE_PATTERN)).isInstanceOf(IllegalStateException.class);
+        assertThat(db.queryForObject("SELECT revision FROM institutional_policies", Integer.class)).isEqualTo(5);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM audit_events", Integer.class)).isZero();
+    }
+
+    @Test
+    void policyAndAuditRollBackWhenReceiptWriteFails() {
+        var operation = UUID.randomUUID();
+        approve(operation);
+        InitialPolicySeedStore target = AopTestUtils.getUltimateTargetObject(policyStore);
+        doThrow(new IllegalStateException("simulated receipt write failure")).when(target).recordReceipt(operation.toString());
+        assertThatThrownBy(() -> policySeed.seed(operation, CHANGE, SAMPLE_PATTERN))
+                .isInstanceOf(RuntimeException.class).hasMessageContaining("simulated receipt write failure");
+        assertThat(policyReader.current()).isEmpty();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM audit_events", Integer.class)).isZero();
+        assertThat(db.queryForObject("SELECT policy_seed_operation_id FROM administration_guard", byte[].class)).isNull();
+    }
+
+    @Test
+    void concurrentApprovedSeedRetriesUseOnePolicyAndOneAuditEvent() throws Exception {
+        var operation = UUID.randomUUID();
+        approve(operation);
+        assertThat(race(() -> policySeed.seed(operation, CHANGE, SAMPLE_PATTERN) == Result.SEEDED))
+                .containsExactlyInAnyOrder(true, false);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM institutional_policies", Integer.class)).isOne();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM audit_events", Integer.class)).isOne();
+    }
+
+    private void approve(UUID operation) {
+        when(approval.authorizeInitialPolicySeed(eq(operation), eq(CHANGE), anyString()))
+                .thenReturn(Optional.of(new Operator("deployment.example", "operator-fixture")));
     }
 
     @Test

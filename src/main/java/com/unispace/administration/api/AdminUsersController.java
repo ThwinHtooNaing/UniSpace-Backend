@@ -1,51 +1,57 @@
 package com.unispace.administration.api;
 
+import com.unispace.administration.api.AdministrationHttp.InvalidRequest;
+import com.unispace.administration.application.RoleManagementService;
+import com.unispace.administration.application.RoleManagementService.Rejected;
+import com.unispace.administration.application.RoleManagementService.Result;
 import com.unispace.administration.application.UserDirectory;
 import com.unispace.administration.application.UserDirectory.Page;
+import com.unispace.identity.application.AuthenticationStateService.AccessSession;
+import com.unispace.identity.application.AuthenticationStateService.Role;
+import com.unispace.notification.application.NotificationOutbox.ConflictingChangeException;
+import jakarta.servlet.http.HttpServletRequest;
 import java.math.BigInteger;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
-import java.util.regex.Pattern;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.TransactionException;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import static com.unispace.administration.api.AdministrationHttp.pageBounds;
+import static com.unispace.administration.api.AdministrationHttp.parseId;
+import static com.unispace.administration.api.AdministrationHttp.parseVersion;
+import static com.unispace.administration.api.AdministrationHttp.problem;
+import static com.unispace.administration.api.AdministrationHttp.readJson;
+import static com.unispace.administration.api.AdministrationHttp.roleChangeProblem;
+
 @RestController
 @RequestMapping("/api/v1/admin/users")
 public class AdminUsersController {
-    private static final Set<String> LIST_PARAMETERS = Set.of("cursor", "limit");
-    private static final Pattern ID = Pattern.compile("[1-9][0-9]{0,19}");
-    private static final Pattern LIMIT = Pattern.compile("[1-9][0-9]?|100");
-    private static final int DEFAULT_LIMIT = 25;
+    private static final Set<String> ROLE_FIELDS = Set.of("targetRole", "expectedRoleVersion");
 
     private final UserDirectory directory;
+    private final RoleManagementService roles;
 
-    public AdminUsersController(UserDirectory directory) {
+    public AdminUsersController(UserDirectory directory, RoleManagementService roles) {
         this.directory = directory;
+        this.roles = roles;
     }
 
     @GetMapping
     ResponseEntity<Page> list(@RequestParam MultiValueMap<String, String> parameters) {
-        if (!LIST_PARAMETERS.containsAll(parameters.keySet())
-                || parameters.values().stream().anyMatch(values -> values.size() != 1)) {
-            throw new InvalidRequest();
-        }
-        String cursor = parameters.getFirst("cursor");
-        String size = parameters.getFirst("limit");
-        BigInteger afterId = cursor == null ? BigInteger.ZERO : parseId(cursor);
-        if (size != null && !LIMIT.matcher(size).matches()) throw new InvalidRequest();
-        int limit = size == null ? DEFAULT_LIMIT : Integer.parseInt(size);
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(directory.list(afterId, limit));
+        var page = pageBounds(parameters);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(directory.list(page.afterId(), page.limit()));
     }
 
     @GetMapping("/{userId}")
@@ -55,14 +61,30 @@ public class AdminUsersController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(entry.get());
     }
 
-    private static BigInteger parseId(String value) {
-        if (!ID.matcher(value).matches()) throw new InvalidRequest();
-        var id = new BigInteger(value);
-        if (id.bitLength() > Long.SIZE) throw new InvalidRequest();
-        return id;
+    @PutMapping("/{userId}/role")
+    ResponseEntity<Result> changeRole(@PathVariable("userId") String userId,
+                                      @AuthenticationPrincipal AccessSession session, HttpServletRequest request) {
+        var targetId = parseId(userId);
+        var assignment = parseAssignment(request);
+        try {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    .body(roles.change(session, targetId, assignment.role(), assignment.version()));
+        } catch (DataAccessException | TransactionException | ConflictingChangeException unavailable) {
+            throw new Rejected(RoleManagementService.Failure.ROLE_CHANGE_UNAVAILABLE);
+        }
     }
 
-    static final class InvalidRequest extends RuntimeException {}
+    private record Assignment(Role role, BigInteger version) {}
+
+    private static Assignment parseAssignment(HttpServletRequest request) {
+        var node = readJson(request, ROLE_FIELDS);
+        try {
+            return new Assignment(Role.valueOf(node.get("targetRole").asString()),
+                    parseVersion(node.get("expectedRoleVersion").asString()));
+        } catch (IllegalArgumentException invalid) {
+            throw new InvalidRequest();
+        }
+    }
 
     @ExceptionHandler(InvalidRequest.class)
     ResponseEntity<Map<String, Object>> invalidRequest() {
@@ -74,10 +96,8 @@ public class AdminUsersController {
         return problem(HttpStatus.SERVICE_UNAVAILABLE, "DIRECTORY_UNAVAILABLE");
     }
 
-    private static ResponseEntity<Map<String, Object>> problem(HttpStatus status, String code) {
-        return ResponseEntity.status(status).cacheControl(CacheControl.noStore())
-                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
-                .body(Map.of("type", "about:blank", "title", status.getReasonPhrase(), "status", status.value(),
-                        "code", code, "traceId", UUID.randomUUID().toString()));
+    @ExceptionHandler(Rejected.class)
+    ResponseEntity<Map<String, Object>> rejected(Rejected rejected) {
+        return roleChangeProblem(rejected);
     }
 }

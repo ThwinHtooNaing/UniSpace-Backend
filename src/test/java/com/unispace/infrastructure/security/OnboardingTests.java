@@ -1,11 +1,15 @@
 package com.unispace.infrastructure.security;
 
+import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.unispace.identity.application.RegistrationEmailSender;
 import com.unispace.identity.persistence.OnboardingRepository;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -139,6 +143,7 @@ class OnboardingTests {
         assertThat(db.queryForObject("SELECT COUNT(*) FROM auth_sessions WHERE user_id=?", Integer.class, user)).isZero();
         verify(challenge, mailbox.delivered.get(email)).andExpect(status().isForbidden());
         request(get(ROOT + "/linked-providers"), token).andExpect(status().isForbidden());
+        request(get(ROOT + "/profile"), token).andExpect(status().isForbidden());
     }
 
     @Test
@@ -153,6 +158,85 @@ class OnboardingTests {
         db.update("DELETE FROM institutional_policies");
         saveProfile().andExpect(status().isServiceUnavailable());
         assertThat(readStatus()).isEqualTo("PENDING_PROFILE");
+    }
+
+    @Test
+    void institutionalPolicyChangesApplyToPendingAndFutureRegistrationsWithoutChangingExistingAccounts() throws Exception {
+        saveProfile().andExpect(status().isOk());
+        String verifiedChallenge = issue();
+        verify(verifiedChallenge, mailbox.delivered.get(email)).andExpect(status().isOk());
+        var registeredUser = user;
+        var registeredEmail = email;
+        storeAccessSession(registeredUser);
+        String existingAccess = tokens.issueAccess(registeredUser, registeredUser);
+        var accountBefore = db.queryForMap("""
+                SELECT status,student_id,student_id_normalized,university_email,email_normalized,email_verified_at,updated_at
+                FROM users WHERE id=?
+                """, registeredUser);
+        var sessionBefore = db.queryForMap("""
+                SELECT device_id,expires_at,revoked_at FROM auth_sessions WHERE id=?
+                """, registeredUser);
+
+        user = newUser();
+        email = "s" + user + "@university.example";
+        token = newFlow(user);
+        saveProfile().andExpect(status().isOk());
+        String pendingChallenge = issue();
+
+        var admin = newUser();
+        db.update("""
+                UPDATE users SET role='ADMIN',status='ACTIVE',email_verified_at=UTC_TIMESTAMP(6) WHERE id=?
+                """, admin);
+        storeAccessSession(admin);
+        request(put("/api/v1/admin/institutional-policy").contentType(MediaType.APPLICATION_JSON)
+                .content(JSON.writeValueAsString(Map.of("expectedRevision", "1", "studentIdPattern", "NEXT-[0-9]{5}",
+                        "allowedEmailDomains", List.of(" NEW.EXAMPLE ")))), tokens.issueAccess(admin, admin))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.revision").value("2"));
+
+        request(get(ROOT + "/authorization"), existingAccess).andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("STUDENT"));
+        assertThat(db.queryForMap("""
+                SELECT status,student_id,student_id_normalized,university_email,email_normalized,email_verified_at,updated_at
+                FROM users WHERE id=?
+                """, registeredUser)).isEqualTo(accountBefore).containsEntry("university_email", registeredEmail);
+        assertThat(db.queryForMap("""
+                SELECT device_id,expires_at,revoked_at FROM auth_sessions WHERE id=?
+                """, registeredUser)).isEqualTo(sessionBefore);
+
+        verify(pendingChallenge, mailbox.delivered.get(email)).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("STUDENT_ID_INVALID"));
+        form(put(ROOT + "/onboarding/profile"), Map.of("firstName", "Ada", "lastName", "Lovelace",
+                "studentId", "NEXT-12345")).andExpect(status().isOk());
+        verify(pendingChallenge, mailbox.delivered.get(email)).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("EMAIL_DOMAIN_NOT_ALLOWED"));
+        assertThat(readStatus()).isEqualTo("PENDING_EMAIL_VERIFICATION");
+
+        user = newUser();
+        token = newFlow(user);
+        saveProfile().andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("STUDENT_ID_INVALID"));
+        form(put(ROOT + "/onboarding/profile"), Map.of("firstName", "Ada", "lastName", "Lovelace",
+                "studentId", "extra-NEXT-12346")).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("STUDENT_ID_INVALID"));
+        form(put(ROOT + "/onboarding/profile"), Map.of("firstName", "Ada", "lastName", "Lovelace",
+                "studentId", "NEXT-12346")).andExpect(status().isOk());
+        challenge("person@sub.new.example").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("EMAIL_DOMAIN_NOT_ALLOWED"));
+        email = "fixture@NEW.EXAMPLE";
+        String newChallenge = issue();
+        verify(newChallenge, mailbox.delivered.get(email)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.accountStatus").value("ACTIVE"));
+    }
+
+    private void storeAccessSession(BigInteger userId) throws Exception {
+        var key = new ECKeyGenerator(Curve.P_256).generate().toPublicJWK();
+        db.update("""
+                INSERT INTO trusted_devices(id,user_id,device_key_hash,public_key_jwk,verified_at)
+                VALUES (?,?,?,?,UTC_TIMESTAMP(6))
+                """, userId, userId, HexFormat.of().formatHex(key.computeThumbprint().decode()), key.toJSONString());
+        db.update("""
+                INSERT INTO auth_sessions(id,user_id,device_id,refresh_token_hash,created_at,expires_at)
+                VALUES (?,?,?,SHA2(?,256),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 DAY)
+                """, userId, userId, userId, "policy-test-" + userId);
     }
 
     @Test

@@ -1,5 +1,13 @@
 package com.unispace.infrastructure.security;
 
+import com.unispace.administration.application.FirstAdminApprovalAuthority;
+import com.unispace.administration.application.FirstAdminApprovalAuthority.ApprovedGrant;
+import com.unispace.administration.application.FirstAdminApprovalAuthority.Nomination;
+import com.unispace.administration.application.FirstAdminCandidateCheck;
+import com.unispace.administration.application.FirstAdminProvisioningService;
+import com.unispace.administration.application.PolicySeedApprovalAuthority.Operator;
+import com.unispace.administration.persistence.FirstAdminGrantStore;
+import com.unispace.audit.application.AuditWriter;
 import com.nimbusds.jose.*;
 import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jose.jwk.*;
@@ -8,6 +16,7 @@ import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import com.unispace.identity.application.GoogleIdentityVerifier;
 import com.unispace.identity.application.RegistrationEmailSender;
+import com.unispace.notification.application.NotificationOutbox;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.file.Path;
@@ -23,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.*;
@@ -32,6 +42,7 @@ import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
@@ -57,9 +68,15 @@ class AuthenticationJourneyTests {
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
 
     @Autowired JdbcTemplate db;
+    @Autowired UniSpaceJwtService tokens;
     @Autowired Environment env;
     @Autowired Mailbox mail;
     @Autowired RSAKey fixtureSigner;
+    @Autowired FirstAdminGrantStore firstAdminStore;
+    @Autowired FirstAdminCandidateCheck firstAdminCandidate;
+    @Autowired AuditWriter audit;
+    @Autowired NotificationOutbox outbox;
+    @Autowired PlatformTransactionManager transactions;
     private final HttpClient client = HttpClient.newHttpClient();
     private String subject;
     private String address;
@@ -83,6 +100,33 @@ class AuthenticationJourneyTests {
                 @Override public Clock withZone(ZoneId zone) { return Clock.offset(Clock.system(zone), Duration.ofSeconds(jwtOffset.get())); }
                 @Override public Instant instant() { return Instant.now().plusSeconds(jwtOffset.get()); }
             });
+        }
+    }
+
+    @Test
+    void firstAdminGrantUsesSignedGoogleOtpAndDeviceProofFromTheNormalB3Journey() throws Exception {
+        address = subject + "@rsu.ac.th";
+        db.update("UPDATE users SET role='STUDENT' WHERE id=1");
+        db.update("UPDATE institutional_policies SET allowed_email_domains=JSON_ARRAY('school.example','rsu.ac.th')");
+        try {
+            var session = register(key());
+            var access = field(session, "accessToken");
+            var verified = tokens.verify(access);
+            var nomination = new Nomination(UUID.randomUUID(), "fixture/first-admin", verified.userId(), verified.bindingId());
+            FirstAdminApprovalAuthority trustedTestOperator = request -> request.equals(nomination)
+                    ? Optional.of(new ApprovedGrant(new Operator("deployment.example", "operator-fixture"), address))
+                    : Optional.empty();
+            var authorities = new StaticListableBeanFactory(Map.of("trustedTestOperator", trustedTestOperator))
+                    .getBeanProvider(FirstAdminApprovalAuthority.class);
+            var grant = new FirstAdminProvisioningService(authorities, firstAdminStore, firstAdminCandidate, audit, outbox, transactions);
+            assertThat(field(ok("GET", ME + "authorization", access, null, 200), "role")).isEqualTo("STUDENT");
+            ok("GET", "/api/v1/admin/users", access, null, 403);
+            assertThat(grant.provision(nomination)).isEqualTo(FirstAdminProvisioningService.Result.GRANTED);
+            assertThat(field(ok("GET", ME + "authorization", access, null, 200), "role")).isEqualTo("ADMIN");
+            ok("GET", "/api/v1/admin/users", access, null, 200);
+        } finally {
+            db.update("UPDATE institutional_policies SET allowed_email_domains=JSON_ARRAY('school.example')");
+            db.update("UPDATE users SET role='ADMIN' WHERE id=1");
         }
     }
 
@@ -143,11 +187,18 @@ class AuthenticationJourneyTests {
         var flow = signIn("DEVICE_VERIFICATION_REQUIRED");
         var proof = ok("POST", DEVICE, flow, Map.of("deviceId", field(initial,"deviceId")),201);
         var returning = prove(flow, proof, firstKey);
+        var returningSession = tokens.verify(field(returning,"accessToken")).bindingId();
+        var sourceFlow = tokens.verify(flow).bindingId();
+        assertThat(db.queryForObject("SELECT source_auth_flow_id FROM auth_sessions WHERE id=?",
+                java.math.BigInteger.class, returningSession)).isEqualTo(sourceFlow);
         assertThat(field(returning,"deviceId")).isEqualTo(field(initial,"deviceId"));
         protectedAccess(returning,200);
         jwtOffset.set(1231);
         protectedAccess(returning,401);
         var rotated = refresh(field(returning,"refreshToken"),200);
+        assertThat(tokens.verify(field(rotated,"accessToken")).bindingId()).isEqualTo(returningSession);
+        assertThat(db.queryForObject("SELECT source_auth_flow_id FROM auth_sessions WHERE id=?",
+                java.math.BigInteger.class, returningSession)).isEqualTo(sourceFlow);
         protectedAccess(rotated,200);
         ok("POST",AUTH+"sign-out",field(rotated,"accessToken"),null,204);
         protectedAccess(rotated,401);
@@ -235,8 +286,10 @@ class AuthenticationJourneyTests {
         var authorized = ok("POST",path,owner,Map.of("signature",signed),200);
         protectedAccess(authorized,200);
         ok("POST",path,owner,Map.of("signature",signed),401);
-        ok("GET",ME+"linked-providers",field(other,"accessToken"),null,403);
-        ok("POST",ME+"linked-providers",field(other,"accessToken"),Map.of(),403);
+        assertThat(ok("GET",ME+"linked-providers",field(other,"accessToken"),null,200)
+                .get("providers").get(0).get("linked").asBoolean()).isTrue();
+        assertThat(field(ok("POST",ME+"linked-providers",field(other,"accessToken"),Map.of(),400),"code"))
+                .isEqualTo("VALIDATION_FAILED");
     }
 
     private JsonNode register(ECKey key) throws Exception {

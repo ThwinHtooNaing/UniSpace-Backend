@@ -4,6 +4,8 @@ import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.unispace.administration.application.UserDirectory;
+import com.unispace.administration.application.InitialPolicySeedService;
+import com.unispace.administration.application.FirstAdminProvisioningService;
 import com.unispace.identity.application.AuthenticationStateService;
 import com.unispace.identity.application.AuthenticationStateService.AccessSession;
 import java.math.BigInteger;
@@ -156,6 +158,8 @@ class SecurityConfigurationTests {
     }
 
     @Test void deniesAnonymousInvalidAndUnimplementedOperations() throws Exception {
+        assertThat(context.getBeansOfType(InitialPolicySeedService.class)).isEmpty();
+        assertThat(context.getBeansOfType(FirstAdminProvisioningService.class)).isEmpty();
         http.perform(get("/probe/member")).andExpect(status().isUnauthorized())
                 .andExpect(header().string("WWW-Authenticate", org.hamcrest.Matchers.startsWith("Bearer")))
                 .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
@@ -164,7 +168,10 @@ class SecurityConfigurationTests {
         call("/probe/member", "invalid").andExpect(status().isUnauthorized());
         String token = access();
         call("/actuator/health", token).andExpect(status().isForbidden());
-        call("/api/v1/me/linked-providers", token).andExpect(status().isForbidden());
+        call("/api/v1/me/linked-providers", token).andExpect(status().isOk())
+                .andExpect(jsonPath("$.providers.length()").value(2));
+        http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/v1/me/linked-providers")
+                .header("Authorization", "Bearer " + token)).andExpect(status().isForbidden());
         http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/v1/auth/challenges"))
                 .andExpect(status().isUnauthorized());
     }
@@ -176,9 +183,11 @@ class SecurityConfigurationTests {
         call("/probe/profile", token).andExpect(status().isForbidden());
         db.update("UPDATE users SET role='ADMIN' WHERE id=?", id);
         call("/probe/admin", token).andExpect(status().isOk());
-        call("/api/v1/admin/role-requests", token).andExpect(status().isForbidden());
+        call("/api/v1/admin/role-requests", token).andExpect(status().isOk());
         call("/probe/admin", flow()).andExpect(status().isForbidden());
         db.update("UPDATE users SET role='STUDENT' WHERE id=?", id);
+        call("/api/v1/admin/role-requests", token).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
         call("/probe/admin", token).andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.status").value(403)).andExpect(jsonPath("$.code").value("ACCESS_DENIED"))
                 .andExpect(jsonPath("$.traceId").isNotEmpty());
@@ -238,7 +247,7 @@ class SecurityConfigurationTests {
             call(path, restricted).andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
         }
         call(target, token).andExpect(status().isNotFound());
-        http.perform(put(ADMIN_USERS + "/" + id + "/role").header("Authorization", "Bearer " + token))
+        http.perform(put(ADMIN_USERS + "/" + id + "/role").header("Authorization", "Bearer " + restricted))
                 .andExpect(status().isForbidden());
     }
 
@@ -293,7 +302,7 @@ class SecurityConfigurationTests {
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(content().json("""
                         {"userId":"%s","firstName":"Admin","lastName":"Reader","role":"ADMIN","accountStatus":"ACTIVE",
-                         "studentId":"Fixture-42","universityEmail":"fixture@example.edu",
+                         "roleVersion":"0","studentId":"Fixture-42","universityEmail":"fixture@example.edu",
                          "channel":{"channelId":"500","name":"Fixture Channel"}}
                         """.formatted(id), JsonCompareMode.STRICT));
     }

@@ -3,6 +3,7 @@ package com.unispace.infrastructure.outbox;
 import com.unispace.notification.application.NotificationOutbox;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -20,7 +21,7 @@ public class JdbcOutbox implements NotificationOutbox {
     private static final int LEASE_SECONDS = 60;
     private static final int INITIAL_RETRY_SECONDS = 5;
     private static final String INBOX_EVENTS = """
-            SELECT id,aggregate_type,aggregate_id,attempt_count,
+            SELECT id,aggregate_type,aggregate_id,attempt_count,deduplication_key,
                    JSON_UNQUOTE(JSON_EXTRACT(payload,'$.recipientId')) AS recipient_id,
                    JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind')) AS kind
             FROM outbox_events WHERE event_type='INBOX_NOTIFICATION' AND event_version=1 AND
@@ -29,8 +30,10 @@ public class JdbcOutbox implements NotificationOutbox {
             WHERE id=? AND status='PROCESSING' AND claimed_by=? AND claim_expires_at>UTC_TIMESTAMP(6)
             """;
 
-    record Event(BigInteger id, String targetType, String targetId, int attempts, String recipientId, String kind) {}
+    record Event(BigInteger id, String targetType, String targetId, int attempts, String recipientId, String kind,
+                 String deduplicationKey) {}
     record Claim(Event event, String leaseToken) {}
+    record ReviewIntent(BigInteger eventId, String recipient, boolean resolved) {}
 
     private final JdbcTemplate jdbc;
 
@@ -94,6 +97,34 @@ public class JdbcOutbox implements NotificationOutbox {
                 """ + CURRENT_LEASE, new BigDecimal(claim.event().id()), claim.leaseToken()) == 1;
     }
 
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean completeReview(Claim claim) {
+        return jdbc.update("""
+                UPDATE outbox_events SET status='DONE',processed_at=UTC_TIMESTAMP(6),
+                    claimed_by=NULL,claim_expires_at=NULL,payload=JSON_SET(payload,'$.inboxReviewResolved',1)
+                """ + CURRENT_LEASE, new BigDecimal(claim.event().id()), claim.leaseToken()) == 1;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public List<ReviewIntent> reviewIntents(Event event) {
+        String key = event.deduplicationKey();
+        String suffix = ":" + event.recipientId();
+        if (key == null || !key.startsWith("inbox:") || !key.endsWith(suffix)) {
+            throw new IllegalArgumentException("Invalid review intent key");
+        }
+        String change = UUID.fromString(key.substring(6, key.length() - suffix.length())).toString();
+        return jdbc.query("""
+                SELECT id,payload->>'$.recipientId' AS recipient,
+                       status='DONE' AND payload->>'$.inboxReviewResolved'='1' AS resolved
+                FROM outbox_events WHERE deduplication_key LIKE ?
+                  AND event_type='INBOX_NOTIFICATION' AND event_version=1
+                  AND aggregate_type=? AND aggregate_id=? AND payload->>'$.kind'=?
+                ORDER BY id
+                """, (row, index) -> new ReviewIntent(row.getBigDecimal(1).toBigIntegerExact(),
+                        row.getString("recipient"), row.getBoolean("resolved")),
+                "inbox:" + change + ":%", event.targetType(), event.targetId(), event.kind());
+    }
+
     @Transactional
     public void fail(Claim claim, boolean permanent) {
         int attempt = claim.event().attempts() + 1;
@@ -114,7 +145,8 @@ public class JdbcOutbox implements NotificationOutbox {
         return jdbc.query(INBOX_EVENTS + eligibility, rows -> rows.next() ? Optional.of(new Event(
                 rows.getBigDecimal("id").toBigIntegerExact(), rows.getString("aggregate_type"),
                 rows.getString("aggregate_id"), rows.getInt("attempt_count"),
-                rows.getString("recipient_id"), rows.getString("kind"))) : Optional.empty());
+                rows.getString("recipient_id"), rows.getString("kind"), rows.getString("deduplication_key")))
+                : Optional.empty());
     }
 
     private Claim claim(Event event) {

@@ -16,6 +16,10 @@ import static java.time.ZoneOffset.UTC;
 
 @Repository
 public class GoogleAuthenticationRepository {
+    private static final String LIVE_CHALLENGE = """
+            AND state_digest IS NULL AND consumed_at IS NULL AND created_at<=UTC_TIMESTAMP(6)
+            AND UTC_TIMESTAMP(6)<expires_at AND UTC_TIMESTAMP(6)<created_at+INTERVAL 5 MINUTE
+            """;
     public record Challenge(BigInteger id, byte[] nonceDigest, Instant createdAt) {}
     public record Account(BigInteger id, String status, boolean verifiedEmail) {}
 
@@ -66,6 +70,33 @@ public class GoogleAuthenticationRepository {
                   AND UTC_TIMESTAMP(6) < expires_at AND UTC_TIMESTAMP(6) < created_at + INTERVAL 5 MINUTE
                   AND UTC_TIMESTAMP(6) < ?
                 """, numericId, nonceDigest, LocalDateTime.ofInstant(proofExpiresAt, UTC)) == 1;
+    }
+
+    public Optional<Challenge> findLinkChallenge(byte[] idDigest, BigInteger userId, BigInteger sessionId) {
+        return jdbc.query("""
+                SELECT id,nonce_digest,created_at FROM provider_auth_challenges
+                WHERE challenge_id_digest=? AND CAST(provider AS BINARY)='GOOGLE'
+                  AND CAST(purpose AS BINARY)='LINK_PROVIDER' AND bound_user_id=? AND bound_session_id=?
+                """ + LIVE_CHALLENGE, rows -> rows.next() ? Optional.of(new Challenge(
+                rows.getBigDecimal("id").toBigIntegerExact(), rows.getBytes("nonce_digest"),
+                rows.getObject("created_at", LocalDateTime.class).toInstant(UTC))) : Optional.empty(),
+                idDigest, new BigDecimal(userId), new BigDecimal(sessionId));
+    }
+
+    public boolean lockLinkingUser(BigInteger userId) {
+        return !jdbc.queryForList("SELECT id FROM users WHERE id=? FOR UPDATE",
+                BigDecimal.class, new BigDecimal(userId)).isEmpty();
+    }
+
+    public boolean consumeLinkChallenge(BigInteger id, BigInteger userId, BigInteger sessionId, byte[] nonceDigest,
+                                        Instant proofExpiresAt) {
+        return jdbc.update("""
+                UPDATE provider_auth_challenges SET consumed_at=UTC_TIMESTAMP(6)
+                WHERE id=? AND nonce_digest=? AND CAST(provider AS BINARY)='GOOGLE'
+                  AND CAST(purpose AS BINARY)='LINK_PROVIDER' AND bound_user_id=? AND bound_session_id=?
+                """ + LIVE_CHALLENGE + " AND UTC_TIMESTAMP(6)<?",
+                new BigDecimal(id), nonceDigest, new BigDecimal(userId), new BigDecimal(sessionId),
+                LocalDateTime.ofInstant(proofExpiresAt, UTC)) == 1;
     }
 
     public Optional<BigInteger> findUserId(String subject) {

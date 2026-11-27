@@ -2,6 +2,7 @@ package com.unispace.infrastructure.security;
 
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
+import com.unispace.UnispaceBackendApplication;
 import com.unispace.identity.persistence.SessionLifecycleRepository;
 import java.math.BigInteger;
 import java.nio.file.Path;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers;
@@ -56,6 +58,7 @@ class SessionLifecycleTests {
     private static final JsonMapper JSON = new JsonMapper();
     private static final AtomicLong IDS = new AtomicLong();
     private static JwtProperties signing;
+    private static String refreshKey;
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
     @TempDir static Path directory;
 
@@ -85,7 +88,8 @@ class SessionLifecycleTests {
         properties.add("unispace.jwt.keys.verification", signing.keys()::verification);
         var secret = new byte[32];
         new SecureRandom().nextBytes(secret);
-        properties.add("unispace.auth.refresh.hmac.key", () -> Base64.getEncoder().encodeToString(secret));
+        refreshKey = Base64.getEncoder().encodeToString(secret);
+        properties.add("unispace.auth.refresh.hmac.key", () -> refreshKey);
     }
 
     @BeforeEach
@@ -96,6 +100,42 @@ class SessionLifecycleTests {
                 INSERT INTO users (id,role,status,email_verified_at,created_at,updated_at)
                 VALUES (?,'STUDENT','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                 """, user);
+    }
+
+    @Test
+    void aNewApplicationInstanceRestoresAndRotatesThePersistedTrustedSession() throws Exception {
+        var fixture = session(null);
+        var original = json(refresh(fixture.refresh()).andExpect(status().isOk()));
+        var bearer = "Bearer " + field(original, "accessToken");
+        var successor = field(original, "refreshToken");
+        try (var restored = new SpringApplicationBuilder(UnispaceBackendApplication.class).profiles("test")
+                .registerShutdownHook(false).run(
+                        "--server.port=0", "--spring.flyway.enabled=false", "--unispace.uploads.enabled=false",
+                        "--spring.datasource.url=" + MYSQL.getJdbcUrl(),
+                        "--spring.datasource.username=" + MYSQL.getUsername(),
+                        "--spring.datasource.password=" + MYSQL.getPassword(),
+                        "--unispace.jwt.issuer=" + signing.issuer(),
+                        "--unispace.jwt.keys.kid=" + signing.keys().kid(),
+                        "--unispace.jwt.keys.signing=" + signing.keys().signing(),
+                        "--unispace.jwt.keys.verification=" + signing.keys().verification(),
+                        "--unispace.auth.refresh.hmac.key=" + refreshKey)) {
+            var restartedHttp = MockMvcBuilders.webAppContextSetup((WebApplicationContext) restored)
+                    .apply(SecurityMockMvcConfigurers.springSecurity()).build();
+            var authorization = "/api/v1/me/authorization";
+            restartedHttp.perform(get(authorization).header("Authorization", bearer))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.userId").value(user.toString()));
+            var next = json(restartedHttp.perform(post(REFRESH).contentType("application/json").content(body(successor)))
+                    .andExpect(status().isOk()));
+            assertThat(field(next, "refreshToken")).isNotEqualTo(successor);
+            assertThat(jwt.verify(field(next, "accessToken")).bindingId()).isEqualTo(fixture.session());
+            assertThat(history(fixture.session())).isEqualTo(2);
+            restartedHttp.perform(post(SIGN_OUT).header("Authorization", "Bearer " + field(next, "accessToken")))
+                    .andExpect(status().isNoContent());
+            restartedHttp.perform(get(authorization).header("Authorization", bearer)).andExpect(status().isUnauthorized());
+            restartedHttp.perform(post(REFRESH).contentType("application/json").content(body(field(next, "refreshToken"))))
+                    .andExpect(status().isUnauthorized());
+            assertThat(revoked(fixture.device(), "trusted_devices")).isTrue();
+        }
     }
 
     @Test

@@ -38,7 +38,7 @@ public class JdbcUserDirectory implements UserDirectory {
     @Override
     public Optional<Detail> find(BigInteger userId) {
         return jdbc.query("""
-                SELECT u.id,u.first_name,u.last_name,u.role,u.status,u.student_id,u.university_email,
+                SELECT u.id,u.first_name,u.last_name,u.role,u.status,u.role_version,u.student_id,u.university_email,
                        c.id AS channel_id,c.name AS channel_name
                 FROM users u
                 LEFT JOIN channel_memberships m ON m.user_id=u.id
@@ -51,7 +51,8 @@ public class JdbcUserDirectory implements UserDirectory {
             var channel = channelId == null ? null : new Channel(channelId.toBigIntegerExact().toString(),
                     row.getString("channel_name"));
             return Optional.of(new Detail(user.userId(), user.firstName(), user.lastName(), user.role(),
-                    user.accountStatus(), row.getString("student_id"), row.getString("university_email"), channel));
+                    user.accountStatus(), row.getBigDecimal("role_version").toBigIntegerExact().toString(),
+                    row.getString("student_id"), row.getString("university_email"), channel));
         }, new BigDecimal(userId));
     }
 

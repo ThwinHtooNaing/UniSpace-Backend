@@ -105,6 +105,37 @@ public class SecurityConfiguration {
                     rules.requestMatchers(HttpMethod.GET, "/api/v1/me/authorization").hasAuthority("ACCESS");
                     rules.requestMatchers(HttpMethod.GET, "/api/v1/admin/users", "/api/v1/admin/users/{userId}")
                             .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.PUT, "/api/v1/admin/users/{userId}/role")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.GET, "/api/v1/admin/institutional-policy")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.PUT, "/api/v1/admin/institutional-policy")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.GET, "/api/v1/admin/role-requests", "/api/v1/admin/role-requests/{requestId}")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.POST, "/api/v1/admin/role-requests/{requestId}/decision")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.GET, "/api/v1/me/role-requests").hasAuthority("ACCESS");
+                    rules.requestMatchers(HttpMethod.POST, "/api/v1/me/role-requests").hasAuthority("ACCESS");
+                    rules.requestMatchers(HttpMethod.GET, "/api/v1/channels", "/api/v1/channels/{channelId}",
+                            "/api/v1/channels/{channelId}/members",
+                            "/api/v1/channels/{channelId}/membership-requests", "/api/v1/me/membership-requests")
+                            .hasAuthority("ACCESS");
+                    rules.requestMatchers(HttpMethod.POST, "/api/v1/channels",
+                            "/api/v1/channels/{channelId}/membership-requests",
+                            "/api/v1/channels/{channelId}/membership-requests/{requestId}/decision",
+                            "/api/v1/me/channel-membership/leave",
+                            "/api/v1/channels/{channelId}/members/{userId}/removal").hasAuthority("ACCESS");
+                    rules.requestMatchers(HttpMethod.DELETE, "/api/v1/me/membership-requests/{requestId}")
+                            .hasAuthority("ACCESS");
+                    rules.requestMatchers(HttpMethod.GET, "/api/v1/admin/channels")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.PATCH, "/api/v1/admin/channels/{channelId}")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.DELETE, "/api/v1/admin/channels/{channelId}")
+                            .access(AdminAuthorization.httpAccess());
+                    rules.requestMatchers(HttpMethod.POST, "/api/v1/admin/channels/{channelId}/owner-removal")
+                            .access(AdminAuthorization.httpAccess());
                     rules.requestMatchers(HttpMethod.GET, "/api/v1/me/onboarding")
                             .hasAnyAuthority("FLOW_PROFILE_REQUIRED", "FLOW_EMAIL_REQUIRED", "FLOW_EMAIL_VERIFICATION_REQUIRED");
                     rules.requestMatchers(HttpMethod.PUT, "/api/v1/me/onboarding/profile")

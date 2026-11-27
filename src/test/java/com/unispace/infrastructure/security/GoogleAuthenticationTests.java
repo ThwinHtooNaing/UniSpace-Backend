@@ -12,6 +12,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +59,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class GoogleAuthenticationTests {
     private static final String CHALLENGES = "/api/v1/auth/challenges";
     private static final String EXCHANGE = "/api/v1/auth/provider-exchange";
+    private static final String PROVIDERS = "/api/v1/me/linked-providers";
     private static final JsonMapper JSON = new JsonMapper();
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
     @TempDir static Path keyDir;
@@ -274,8 +276,199 @@ class GoogleAuthenticationTests {
                 WHERE purpose='LINK_PROVIDER' AND bound_user_id=? AND bound_session_id=? AND challenge_id_digest=?
                 """, Integer.class, uid, uid, UniSpaceJwtService.digest(issued.get("challengeId").asString()))).isOne();
         exchange(issued, "wrong-purpose").andExpect(status().isUnauthorized());
-        http.perform(post("/api/v1/me/linked-providers").header("Authorization", "Bearer " + access))
-                .andExpect(status().isForbidden());
+        http.perform(post(PROVIDERS).header("Authorization", "Bearer " + access)
+                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void linksVerifiedGoogleToAnExistingOtherProviderAccountAndSignInReusesIt() throws Exception {
+        var account = activeAccount("APPLE", UUID.randomUUID().toString());
+        String access = tokens.issueAccess(account, account);
+        int users = userCount();
+        var challenge = linkChallenge(access);
+        when(verifier.verify("link")).thenReturn(proof(challenge.get("nonce").asString()));
+        link(access, challenge, "link").andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.providers[0].provider").value("GOOGLE"))
+                .andExpect(jsonPath("$.providers[0].linked").value(true))
+                .andExpect(jsonPath("$.providers[1].linked").value(true))
+                .andExpect(jsonPath("$.accessToken").doesNotExist());
+        link(access, challenge, "link").andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("AUTH_CHALLENGE_INVALID_OR_EXPIRED"));
+        var retry = linkChallenge(access);
+        when(verifier.verify("retry")).thenReturn(proof(retry.get("nonce").asString()));
+        link(access, retry, "retry").andExpect(status().isOk()).andExpect(jsonPath("$.providers[0].linked").value(true));
+        var signIn = json(exchange(challenge(), "sign-in").andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DEVICE_VERIFICATION_REQUIRED")));
+        assertThat(tokens.verify(signIn.get("flowToken").asString()).userId()).isEqualTo(account);
+        assertThat(db.queryForObject("SELECT role FROM users WHERE id=?", String.class, account)).isEqualTo("MANAGEMENT");
+        assertThat(userCount()).isEqualTo(users);
+        assertThat(identities()).isOne();
+    }
+
+    @Test
+    void foreignSubjectAndSecondGoogleSubjectBothConflictWithoutReassignment() throws Exception {
+        var owner = activeAccount("GOOGLE", subject);
+        var other = activeAccount("APPLE", UUID.randomUUID().toString());
+        var googleAccount = activeAccount("GOOGLE", UUID.randomUUID().toString());
+        String otherAccess = tokens.issueAccess(other, other);
+        String googleAccess = tokens.issueAccess(googleAccount, googleAccount);
+        int users = userCount();
+        var foreign = linkChallenge(otherAccess);
+        when(verifier.verify("foreign")).thenReturn(proof(foreign.get("nonce").asString()));
+        var conflict = json(link(otherAccess, foreign, "foreign").andExpect(status().isConflict()));
+        assertThat(conflict.get("code").asString()).isEqualTo("PROVIDER_LINK_CONFLICT");
+        assertThat(conflict.propertyNames()).containsExactlyInAnyOrder("type", "title", "status", "code", "traceId");
+        link(otherAccess, foreign, "foreign").andExpect(status().isUnauthorized());
+
+        var replace = linkChallenge(googleAccess);
+        var nextSubject = UUID.randomUUID().toString();
+        when(verifier.verify("replacement")).thenReturn(proof(nextSubject, replace.get("nonce").asString()));
+        link(googleAccess, replace, "replacement").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("PROVIDER_LINK_CONFLICT"));
+        assertThat(db.queryForObject("SELECT user_id FROM provider_identities WHERE provider_subject=?",
+                BigInteger.class, subject)).isEqualTo(owner);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM provider_identities WHERE provider_subject=?",
+                Integer.class, nextSubject)).isZero();
+        assertThat(userCount()).isEqualTo(users);
+    }
+
+    @Test
+    void linkingRechecksPurposeSessionProofAndAppleDeferral() throws Exception {
+        var account = activeAccount("APPLE", UUID.randomUUID().toString());
+        String access = tokens.issueAccess(account, account);
+        var alternateSession = insertSession(account);
+        String alternative = tokens.issueAccess(account, alternateSession);
+        var challenge = linkChallenge(access);
+        link(alternative, challenge, "unused").andExpect(status().isUnauthorized());
+        link(access, challenge(), "unused").andExpect(status().isUnauthorized());
+        when(verifier.verify("invalid")).thenThrow(new GoogleIdentityVerifier.InvalidProof());
+        link(access, challenge, "invalid").andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("AUTH_PROVIDER_INVALID"));
+        when(verifier.verify("nonce")).thenReturn(proof("wrong"));
+        link(access, challenge, "nonce").andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("AUTH_NONCE_MISMATCH"));
+        when(verifier.verify("expired")).thenReturn(new GoogleIdentityVerifier.Proof(subject,
+                challenge.get("nonce").asString(), Instant.now().minusSeconds(2), Instant.now().minusSeconds(1), null, null));
+        link(access, challenge, "expired").andExpect(status().isUnauthorized());
+        assertThat(identities()).isZero();
+        http.perform(post(PROVIDERS).header("Authorization", "Bearer " + access).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"provider\":\"APPLE\",\"challengeId\":\"stub\",\"idToken\":\"stub\"}"))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUTH_PROVIDER_UNAVAILABLE"));
+        when(verifier.verify("revoked")).thenAnswer(call -> {
+            db.update("UPDATE auth_sessions SET revoked_at=UTC_TIMESTAMP(6) WHERE id=?", account);
+            return proof(challenge.get("nonce").asString());
+        });
+        link(access, challenge, "revoked").andExpect(status().isForbidden());
+        assertThat(identities()).isZero();
+    }
+
+    @Test
+    void competingAccountsCanLinkOneGoogleSubjectOnlyOnce() throws Exception {
+        var first = activeAccount("APPLE", UUID.randomUUID().toString());
+        var second = activeAccount("APPLE", UUID.randomUUID().toString());
+        var one = tokens.issueAccess(first, first);
+        var two = tokens.issueAccess(second, second);
+        var ch1 = linkChallenge(one);
+        var ch2 = linkChallenge(two);
+        var barrier = new CyclicBarrier(2);
+        when(verifier.verify(any())).thenAnswer(call -> {
+            barrier.await(10, TimeUnit.SECONDS);
+            return proof(call.getArgument(0));
+        });
+        var results = race(() -> link(one, ch1, ch1.get("nonce").asString()).andReturn().getResponse().getStatus(),
+                () -> link(two, ch2, ch2.get("nonce").asString()).andReturn().getResponse().getStatus());
+        assertThat(results).containsExactlyInAnyOrder(200, 409);
+        assertThat(db.queryForObject("SELECT user_id FROM provider_identities WHERE provider_subject=?",
+                BigInteger.class, subject)).isEqualTo(results.getFirst() == 200 ? first : second);
+        assertThat(identities()).isOne();
+    }
+
+    @Test
+    void concurrentLinkAndSignInConvergeOnOneGoogleIdentity() throws Exception {
+        var account = activeAccount("APPLE", UUID.randomUUID().toString());
+        var access = tokens.issueAccess(account, account);
+        var linking = linkChallenge(access);
+        var signingIn = challenge();
+        int users = userCount();
+        var barrier = new CyclicBarrier(2);
+        when(verifier.verify(any())).thenAnswer(call -> {
+            barrier.await(10, TimeUnit.SECONDS);
+            return proof(call.getArgument(0));
+        });
+        var responses = race(() -> link(access, linking, linking.get("nonce").asString()),
+                () -> request(signingIn, signingIn.get("nonce").asString()));
+        var linkStatus = responses.getFirst().andReturn().getResponse().getStatus();
+        var flow = json(responses.getLast().andExpect(status().isOk()));
+        var owner = tokens.verify(flow.get("flowToken").asString()).userId();
+        assertThat(linkStatus).isIn(200, 409);
+        assertThat(owner.equals(account)).isEqualTo(linkStatus == 200);
+        assertThat(userCount()).isEqualTo(users + (linkStatus == 409 ? 1 : 0));
+        assertThat(identities()).isOne();
+    }
+
+    private BigInteger activeAccount(String provider, String providerSubject) {
+        String email = UUID.randomUUID() + "@fixture.example";
+        db.update("""
+                INSERT INTO users(role,status,university_email,email_normalized,email_verified_at,created_at,updated_at)
+                VALUES ('MANAGEMENT','ACTIVE',?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                """, email, email);
+        var user = db.queryForObject("SELECT id FROM users WHERE email_normalized=?", BigInteger.class, email);
+        db.update("""
+                INSERT INTO provider_identities(user_id,provider,provider_subject,linked_at)
+                VALUES (?,?,?,UTC_TIMESTAMP(6))
+                """, user, provider, providerSubject);
+        db.update("""
+                INSERT INTO auth_sessions(id,user_id,device_id,refresh_token_hash,created_at,expires_at)
+                VALUES (?,?,?,SHA2(?,256),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 DAY)
+                """, user, user, insertDevice(user), UUID.randomUUID().toString());
+        return user;
+    }
+
+    private BigInteger insertDevice(BigInteger user) {
+        try {
+            var key = new ECKeyGenerator(Curve.P_256).generate().toPublicJWK();
+            db.update("""
+                    INSERT INTO trusted_devices(id,user_id,device_key_hash,public_key_jwk,verified_at)
+                    VALUES (?,?,?,?,UTC_TIMESTAMP(6))
+                    """, user, user, HexFormat.of().formatHex(key.computeThumbprint().decode()), key.toJSONString());
+            return user;
+        } catch (com.nimbusds.jose.JOSEException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private BigInteger insertSession(BigInteger user) {
+        String fixture = UUID.randomUUID().toString();
+        var id = user.add(BigInteger.valueOf(1_000_000));
+        db.update("""
+                INSERT INTO auth_sessions(id,user_id,device_id,refresh_token_hash,created_at,expires_at)
+                VALUES (?,?,?,SHA2(?,256),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 DAY)
+                """, id, user, user, fixture);
+        return id;
+    }
+
+    private int userCount() {
+        return db.queryForObject("SELECT COUNT(*) FROM users", Integer.class);
+    }
+
+    private JsonNode linkChallenge(String access) throws Exception {
+        return json(http.perform(post(CHALLENGES).header("Authorization", "Bearer " + access)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"provider\":\"GOOGLE\",\"purpose\":\"LINK_PROVIDER\"}"))
+                .andExpect(status().isCreated()));
+    }
+
+    private ResultActions link(String access, JsonNode challenge, String fixture) throws Exception {
+        return http.perform(post(PROVIDERS).header("Authorization", "Bearer " + access)
+                .contentType(MediaType.APPLICATION_JSON).content(JSON.writeValueAsString(Map.of(
+                        "provider", "GOOGLE", "challengeId", challenge.get("challengeId").asString(), "idToken", fixture))));
+    }
+
+    private static <T> List<T> race(Callable<T> one, Callable<T> two) throws Exception {
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(one);
+            var second = workers.submit(two);
+            return List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+        }
     }
 
     private List<Integer> concurrent(JsonNode first, JsonNode second) throws Exception {
@@ -296,6 +489,10 @@ class GoogleAuthenticationTests {
     }
 
     private GoogleIdentityVerifier.Proof proof(String nonce) {
+        return proof(subject, nonce);
+    }
+
+    private static GoogleIdentityVerifier.Proof proof(String subject, String nonce) {
         return new GoogleIdentityVerifier.Proof(subject, nonce, Instant.now(), Instant.now().plusSeconds(300), "Ada", "Lovelace");
     }
 

@@ -45,7 +45,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.reset;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -150,6 +150,7 @@ class DeviceAuthenticationTests {
         assertThat(db.queryForObject("SELECT refresh_token_hash FROM auth_sessions WHERE user_id=?", String.class,user))
                 .matches("[0-9a-f]{64}").isNotEqualTo(value(session,"refreshToken"));
         assertThat(count("trusted_devices")).isOne();
+        assertSessionOrigin();
         prove(proof,key).andExpect(status().isUnauthorized());
     }
 
@@ -178,6 +179,7 @@ class DeviceAuthenticationTests {
         postJson(path+"/verify-otp",Map.of("code",newCode),false).andExpect(status().isBadRequest());
         ECKey key = key();
         complete(register(replacement,key),key);
+        assertSessionOrigin();
     }
 
     @Test
@@ -214,6 +216,7 @@ class DeviceAuthenticationTests {
         var proof = asJson(start(Map.of("deviceId", value(session,"deviceId"))).andExpect(status().isCreated())
                 .andExpect(jsonPath("$.nextAction").value("DEVICE_PROOF_REQUIRED")));
         complete(proof,key);
+        assertSessionOrigin();
         assertThat(count("trusted_devices")).isOne();
         assertThat(mailbox.sent.get()).isEqualTo(sent);
 
@@ -257,15 +260,21 @@ class DeviceAuthenticationTests {
     void rollsBackProofTrustAndFlowWhenSessionWriteFails() throws Exception {
         ECKey key = key();
         var proof = register(eligible(),key);
-        doThrow(new DataAccessResourceFailureException("internal fixture")).when(store)
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            throw new DataAccessResourceFailureException("internal fixture");
+        }).when(store)
                 .createSession(any(),any(),any(),any(),any());
         prove(proof,key).andExpect(status().isServiceUnavailable());
         assertThat(count("trusted_devices")).isZero();
         assertThat(count("auth_sessions")).isZero();
+        assertThat(db.queryForObject("SELECT completed_at FROM auth_flows WHERE id=?", java.time.LocalDateTime.class,
+                tokens.verify(token).bindingId())).isNull();
         assertThat(db.queryForObject("SELECT COUNT(*) FROM device_signature_challenges WHERE user_id=? AND consumed_at IS NULL",
                 Integer.class,user)).isOne();
         reset(store);
         complete(proof,key);
+        assertSessionOrigin();
     }
 
     @Test
@@ -281,6 +290,30 @@ class DeviceAuthenticationTests {
         }
         assertThat(count("trusted_devices")).isOne();
         assertThat(count("auth_sessions")).isOne();
+        assertSessionOrigin();
+    }
+
+    @Test
+    void concurrentReturningFlowsEachRecordTheirOwnOrigin() throws Exception {
+        ECKey key = key();
+        var initial = complete(register(eligible(),key),key);
+        String initialFlow = token;
+        String firstFlow = newFlow(user);
+        token = firstFlow;
+        var firstProof = asJson(start(Map.of("deviceId",value(initial,"deviceId"))).andExpect(status().isCreated()));
+        String secondFlow = newFlow(user);
+        token = secondFlow;
+        var secondProof = asJson(start(Map.of("deviceId",value(initial,"deviceId"))).andExpect(status().isCreated()));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(() -> submitProof(firstProof,sign(firstProof,key),firstFlow).andReturn());
+            var second = pool.submit(() -> submitProof(secondProof,sign(secondProof,key),secondFlow).andReturn());
+            assertThat(first.get(10, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(200);
+            assertThat(second.get(10, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(200);
+        }
+        assertThat(db.queryForList("SELECT source_auth_flow_id FROM auth_sessions WHERE user_id=?", BigInteger.class,user))
+                .containsExactlyInAnyOrder(tokens.verify(initialFlow).bindingId(), tokens.verify(firstFlow).bindingId(),
+                        tokens.verify(secondFlow).bindingId());
+        assertThat(count("trusted_devices")).isOne();
     }
 
     @Test
@@ -321,6 +354,12 @@ class DeviceAuthenticationTests {
         return db.queryForObject("SELECT COUNT(*) FROM " + table + " WHERE user_id=?",Integer.class,user);
     }
 
+    private void assertSessionOrigin() {
+        assertThat(db.queryForObject("""
+                SELECT source_auth_flow_id FROM auth_sessions WHERE user_id=? ORDER BY id DESC LIMIT 1
+                """, BigInteger.class, user)).isEqualTo(tokens.verify(token).bindingId());
+    }
+
     private ResultActions start(Map<String,Object> body) throws Exception { return postJson(ROOT,body,false); }
 
     private JsonNode register(JsonNode enrollment, ECKey key) throws Exception {
@@ -337,7 +376,13 @@ class DeviceAuthenticationTests {
     private ResultActions prove(JsonNode proof, ECKey key) throws Exception { return submitProof(proof,sign(proof,key)); }
 
     private ResultActions submitProof(JsonNode proof, String signature) throws Exception {
-        return postJson(ROOT+"/"+value(proof,"challengeId")+"/verify-proof",Map.of("signature",signature),false);
+        return submitProof(proof, signature, token);
+    }
+
+    private ResultActions submitProof(JsonNode proof, String signature, String flowToken) throws Exception {
+        return http.perform(post(ROOT+"/"+value(proof,"challengeId")+"/verify-proof")
+                .header("Authorization","Bearer "+flowToken).contentType(MediaType.APPLICATION_JSON)
+                .content(JSON.writeValueAsString(Map.of("signature",signature))));
     }
 
     private static String sign(JsonNode proof, ECKey key) throws Exception {

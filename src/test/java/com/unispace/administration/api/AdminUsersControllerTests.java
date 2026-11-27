@@ -1,5 +1,6 @@
 package com.unispace.administration.api;
 
+import com.unispace.administration.application.RoleManagementService;
 import com.unispace.administration.application.UserDirectory;
 import com.unispace.administration.application.UserDirectory.Page;
 import java.math.BigInteger;
@@ -15,7 +16,7 @@ import static org.mockito.Mockito.when;
 
 class AdminUsersControllerTests {
     private final UserDirectory directory = mock(UserDirectory.class);
-    private final AdminUsersController controller = new AdminUsersController(directory);
+    private final AdminUsersController controller = new AdminUsersController(directory, mock(RoleManagementService.class));
 
     @Test
     void startsAtTheFirstIdWithTheDefaultPageSize() {
@@ -44,20 +45,20 @@ class AdminUsersControllerTests {
         duplicate.add("limit", "2");
         var search = new LinkedMultiValueMap<String, String>();
         search.add("search", "example");
-        assertThatThrownBy(() -> controller.list(duplicate)).isInstanceOf(AdminUsersController.InvalidRequest.class);
-        assertThatThrownBy(() -> controller.list(search)).isInstanceOf(AdminUsersController.InvalidRequest.class);
+        assertThatThrownBy(() -> controller.list(duplicate)).isInstanceOf(AdministrationHttp.InvalidRequest.class);
+        assertThatThrownBy(() -> controller.list(search)).isInstanceOf(AdministrationHttp.InvalidRequest.class);
         verifyNoInteractions(directory);
     }
 
     @Test
     void rejectsNonCanonicalAndOutOfRangeIdentifiersAndLimits() {
         for (String id : List.of("0", "01", "-1", "1e2", "18446744073709551616", "999999999999999999999")) {
-            assertThatThrownBy(() -> controller.detail(id)).isInstanceOf(AdminUsersController.InvalidRequest.class);
+            assertThatThrownBy(() -> controller.detail(id)).isInstanceOf(AdministrationHttp.InvalidRequest.class);
         }
         for (String limit : List.of("", "0", "-1", "101", "01", "9999999999")) {
             var parameters = new LinkedMultiValueMap<String, String>();
             parameters.add("limit", limit);
-            assertThatThrownBy(() -> controller.list(parameters)).isInstanceOf(AdminUsersController.InvalidRequest.class);
+            assertThatThrownBy(() -> controller.list(parameters)).isInstanceOf(AdministrationHttp.InvalidRequest.class);
         }
         verifyNoInteractions(directory);
     }

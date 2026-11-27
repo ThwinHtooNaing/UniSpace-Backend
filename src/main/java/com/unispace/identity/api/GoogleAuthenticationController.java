@@ -1,6 +1,8 @@
 package com.unispace.identity.api;
 
 import com.unispace.identity.application.AuthenticationStateService;
+import com.unispace.identity.application.AuthenticationStateService.AccessSession;
+import com.unispace.identity.application.CurrentProfileService.LinkedProviders;
 import com.unispace.identity.application.GoogleSignInService;
 import com.unispace.identity.application.GoogleSignInService.Failure;
 import com.unispace.identity.application.GoogleSignInService.Rejected;
@@ -16,6 +18,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -27,7 +30,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 @RestController
-@RequestMapping(path = "/api/v1/auth", consumes = MediaType.APPLICATION_JSON_VALUE)
+@RequestMapping(path = "/api/v1", consumes = MediaType.APPLICATION_JSON_VALUE)
 @ConditionalOnProperty(prefix = "unispace.auth.google", name = "audience")
 public class GoogleAuthenticationController {
     private static final int MAX_BODY_BYTES = 24 * 1024;
@@ -39,7 +42,7 @@ public class GoogleAuthenticationController {
         this.signIn = signIn;
     }
 
-    @PostMapping("/challenges")
+    @PostMapping("/auth/challenges")
     ResponseEntity<GoogleSignInService.ChallengeResponse> challenge(HttpServletRequest request, Authentication authentication) {
         var body = body(request, Set.of("provider", "purpose"));
         requireGoogle(body);
@@ -60,13 +63,23 @@ public class GoogleAuthenticationController {
                 .body(signIn.challenge(bound));
     }
 
-    @PostMapping("/provider-exchange")
+    @PostMapping("/auth/provider-exchange")
     ResponseEntity<GoogleSignInService.FlowResponse> exchange(HttpServletRequest request) {
         var body = body(request, Set.of("provider", "challengeId", "idToken"));
         requireGoogle(body);
         String challengeId = requiredText(body, "challengeId", 128);
         String token = requiredText(body, "idToken", 16 * 1024);
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(signIn.exchange(challengeId, token));
+    }
+
+    @PostMapping("/me/linked-providers")
+    ResponseEntity<LinkedProviders> link(@AuthenticationPrincipal AccessSession session, HttpServletRequest request) {
+        if (request.getQueryString() != null) throw new InvalidRequest();
+        var body = body(request, Set.of("provider", "challengeId", "idToken"));
+        requireGoogle(body);
+        var response = signIn.link(session, requiredText(body, "challengeId", 128),
+                requiredText(body, "idToken", 16 * 1024));
+        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(response);
     }
 
     private static JsonNode body(HttpServletRequest request, Set<String> fields) {
@@ -99,6 +112,7 @@ public class GoogleAuthenticationController {
     ResponseEntity<Map<String, Object>> rejected(Rejected error) {
         return problem(switch (error.failure()) {
             case ACCESS_DENIED, ACCOUNT_DISABLED -> HttpStatus.FORBIDDEN;
+            case PROVIDER_LINK_CONFLICT -> HttpStatus.CONFLICT;
             case AUTH_PROVIDER_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
             default -> HttpStatus.UNAUTHORIZED;
         }, error.failure().name());

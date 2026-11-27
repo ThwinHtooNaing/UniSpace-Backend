@@ -2,6 +2,7 @@ package com.unispace.identity.application;
 
 import com.unispace.administration.application.InstitutionalRegistrationPolicy;
 import com.unispace.administration.application.InstitutionalRegistrationPolicy.Rules;
+import com.unispace.administration.application.UniversityEmailDomain;
 import com.unispace.identity.application.AuthenticationStateService.FlowStep;
 import com.unispace.identity.application.AuthenticationStateService.RegistrationFlow;
 import com.unispace.identity.persistence.OnboardingRepository;
@@ -37,8 +38,7 @@ public class OnboardingService {
     private static final String PURPOSE = "REGISTRATION";
     private static final Pattern EMAIL = Pattern.compile(
             "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
-            + "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-            + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+");
+            + UniversityEmailDomain.SYNTAX);
     private final OnboardingRepository store;
     private final AuthenticationStateService auth;
     private final InstitutionalRegistrationPolicy policy;
@@ -179,7 +179,7 @@ public class OnboardingService {
     }
 
     private static void checkEmailDomain(String email, Rules rules) {
-        String domain = email.substring(email.lastIndexOf('@') + 1).toLowerCase(Locale.ROOT);
+        String domain = UniversityEmailDomain.normalize(email.substring(email.lastIndexOf('@') + 1));
         if (!rules.emailDomains().contains(domain)) throw new Rejected(Failure.EMAIL_DOMAIN_NOT_ALLOWED);
     }
 
