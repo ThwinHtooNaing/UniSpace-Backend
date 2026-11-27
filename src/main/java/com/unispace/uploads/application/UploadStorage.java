@@ -43,6 +43,9 @@ public interface UploadStorage {
 
     List<Part> parts(String key, String multipartId);
 
+    /** Probe a recorded key and opaque ID together. A listing is not an ownership check. */
+    boolean multipartExists(String key, String multipartId);
+
     void complete(String key, String multipartId, List<Part> parts);
 
     void abort(String key, String multipartId);

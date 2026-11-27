@@ -36,6 +36,57 @@ class UploadWorkflowMigrationTests {
     }
 
     @Test
+    void cleanInstallAppliesSixVersionsWithNullableBinaryMultipartIds() {
+        try (var mysql = new MySQLContainer("mysql:8.4")) {
+            mysql.start();
+            var source = source(mysql);
+            var v6 = flyway(source, "6");
+            assertThat(v6.migrate().migrationsExecuted).isEqualTo(6);
+            v6.validate();
+            assertThat(v6.migrate().migrationsExecuted).isZero();
+            assertV6Column(new JdbcTemplate(source));
+        }
+    }
+
+    @Test
+    void populatedV5UpgradePreservesDataAndRoundTripsFullMultipartIds() {
+        try (var mysql = new MySQLContainer("mysql:8.4")) {
+            mysql.start();
+            var source = source(mysql);
+            var jdbc = new JdbcTemplate(source);
+            assertThat(flyway(source, "5").migrate().migrationsExecuted).isEqualTo(5);
+            populateV4(jdbc);
+            jdbc.update("UPDATE upload_sessions SET storage_upload_id=? WHERE id=51", "MiX/+_".repeat(42) + "%2F");
+            var before = snapshot(jdbc);
+            var v6 = flyway(source, "6");
+            assertThat(v6.migrate().migrationsExecuted).isOne();
+            assertThat(snapshot(jdbc)).isEqualTo(before);
+            v6.validate();
+            assertV6Column(jdbc);
+
+            String observedLength = "A+z/0_=-".repeat(42) + "MiX%2F?";
+            String boundary = "A/+=".repeat(256);
+            for (String id : List.of(observedLength, boundary)) {
+                assertThat(jdbc.update("UPDATE upload_sessions SET storage_upload_id=? WHERE id=51", id)).isOne();
+                assertThat(new JdbcTemplate(source).queryForObject(
+                        "SELECT storage_upload_id FROM upload_sessions WHERE id=51", String.class)).isEqualTo(id);
+            }
+            assertThatThrownBy(() -> jdbc.update("UPDATE upload_sessions SET storage_upload_id=? WHERE id=51",
+                    boundary + "x")).isInstanceOf(DataAccessException.class);
+            assertThat(jdbc.queryForObject("SELECT storage_upload_id FROM upload_sessions WHERE id=51", String.class))
+                    .isEqualTo(boundary);
+        }
+    }
+
+    private static void assertV6Column(JdbcTemplate jdbc) {
+        assertThat(jdbc.queryForObject("""
+                SELECT CONCAT(COLUMN_TYPE,':',IS_NULLABLE,':',COLLATION_NAME)
+                FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND table_name='upload_sessions' AND column_name='storage_upload_id'
+                """, String.class)).isEqualTo("varchar(1024):YES:utf8mb4_0900_bin");
+    }
+
+    @Test
     void populatedUpgradePreservesRowsAndExistingConstraintsWhileFencingManagedIntents() {
         try (var mysql = new MySQLContainer("mysql:8.4")) {
             mysql.start();

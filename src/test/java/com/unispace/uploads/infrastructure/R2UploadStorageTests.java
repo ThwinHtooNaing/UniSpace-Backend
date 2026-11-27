@@ -25,6 +25,8 @@ import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 class R2UploadStorageTests {
+    private static final String LONG_ID = "A+z/0_=-".repeat(42) + "MiX%2F?";
+
     @Test
     void signsExactLengthAndScopesCredentialToOneMultipartPartWithoutNetworkUse() {
         var api = mock(S3Client.class);
@@ -33,14 +35,15 @@ class R2UploadStorageTests {
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")))
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build()).build();
         try (var storage = new R2UploadStorage(api, presigner, "private-bucket")) {
-            var authorization = storage.authorize("uploads/opaque", "provider-id", 3, 863, Duration.ofSeconds(60));
+            var authorization = storage.authorize("uploads/opaque", LONG_ID, 3, 863, Duration.ofSeconds(60));
             assertThat(authorization.url().getPath()).isEqualTo("/private-bucket/uploads/opaque");
             var query = URLDecoder.decode(authorization.url().getRawQuery(), StandardCharsets.UTF_8);
-            assertThat(query).contains("uploadId=provider-id", "partNumber=3", "X-Amz-Expires=60",
-                    "X-Amz-SignedHeaders=content-length;host").doesNotContain("checksum");
+            assertThat(List.of(query.split("&"))).contains("uploadId=" + LONG_ID, "partNumber=3", "X-Amz-Expires=60",
+                    "X-Amz-SignedHeaders=content-length;host");
+            assertThat(query).doesNotContain("checksum");
             assertThat(authorization.headers()).containsEntry("Content-Length", List.of("863"));
             assertThat(authorization.expiresAt()).isBetween(Instant.now().plusSeconds(50), Instant.now().plusSeconds(60));
-            assertThat(authorization.toString()).doesNotContain("provider-id", "Signature");
+            assertThat(authorization.toString()).doesNotContain(LONG_ID, "Signature");
         }
     }
 
@@ -81,9 +84,9 @@ class R2UploadStorageTests {
                         .credentialsProvider(credentials).serviceConfiguration(configuration).build(), "private-bucket")) {
             String key = "uploads/opaque";
             script.add(ok("""
-                    <InitiateMultipartUploadResult><UploadId>multipart-a</UploadId></InitiateMultipartUploadResult>
-                    """));
-            assertThat(storage.initiate(key, "application/pdf")).isEqualTo("multipart-a");
+                    <InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>
+                    """.formatted(LONG_ID)));
+            assertThat(storage.initiate(key, "application/pdf")).isEqualTo(LONG_ID).hasSize(343);
             var create = seen.remove();
             assertThat(create.method()).isEqualTo("POST");
             assertThat(create.uri().getRawQuery()).startsWith("uploads");
@@ -92,28 +95,44 @@ class R2UploadStorageTests {
 
             script.add(ok("""
                     <ListMultipartUploadsResult><IsTruncated>false</IsTruncated>
-                    <Upload><Key>uploads/opaque</Key><UploadId>multipart-a</UploadId></Upload>
+                    <Upload><Key>uploads/opaque</Key><UploadId>listing-handle-a</UploadId></Upload>
                     <Upload><Key>uploads/opaque-neighbor</Key><UploadId>other-id</UploadId></Upload>
                     </ListMultipartUploadsResult>
                     """));
-            assertThat(storage.multipartUploads(key)).containsExactly("multipart-a");
+            assertThat(storage.multipartUploads(key)).containsExactly("listing-handle-a");
             assertThat(seen.remove().uri().getQuery()).contains("prefix=uploads/opaque");
 
             script.add(ok("""
-                    <ListPartsResult><IsTruncated>false</IsTruncated>
+                    <ListMultipartUploadsResult><IsTruncated>false</IsTruncated>
+                    <Upload><Key>uploads/opaque</Key><UploadId>listing-handle-b</UploadId></Upload>
+                    </ListMultipartUploadsResult>
+                    """));
+            assertThat(storage.multipartUploads(key)).containsExactly("listing-handle-b");
+            assertThat(seen.remove().uri().getQuery()).contains("prefix=uploads/opaque");
+
+            script.add(ok("""
+                    <ListPartsResult><Key>uploads/opaque</Key><UploadId>%s</UploadId>
+                    <IsTruncated>false</IsTruncated></ListPartsResult>
+                    """.formatted(LONG_ID)));
+            assertThat(storage.multipartExists(key, LONG_ID)).isTrue();
+            assertThat(seen.remove().uri().getQuery()).contains("uploadId=" + LONG_ID, "max-parts=1");
+
+            script.add(ok("""
+                    <ListPartsResult><Key>uploads/opaque</Key><UploadId>%s</UploadId><IsTruncated>false</IsTruncated>
                     <Part><PartNumber>1</PartNumber><LastModified>2026-11-27T00:00:00Z</LastModified>
                     <ETag>&quot;first&quot;</ETag><Size>8388608</Size></Part>
                     <Part><PartNumber>2</PartNumber><LastModified>2026-11-27T00:00:00Z</LastModified>
                     <ETag>&quot;second&quot;</ETag><Size>45</Size></Part></ListPartsResult>
-                    """));
-            var parts = storage.parts(key, "multipart-a");
+                    """.formatted(LONG_ID)));
+            var parts = storage.parts(key, LONG_ID);
             assertThat(parts).extracting(com.unispace.uploads.application.UploadStorage.Part::etag)
                     .containsExactly("\"first\"", "\"second\"");
-            assertThat(seen.remove().uri().getQuery()).contains("uploadId=multipart-a");
+            assertThat(seen.remove().uri().getQuery()).contains("uploadId=" + LONG_ID);
 
             script.add(ok("<CompleteMultipartUploadResult><ETag>object-etag</ETag></CompleteMultipartUploadResult>"));
-            storage.complete(key, "multipart-a", parts);
+            storage.complete(key, LONG_ID, parts);
             var complete = seen.remove();
+            assertThat(complete.uri().getQuery()).contains("uploadId=" + LONG_ID);
             assertThat(complete.headers().getFirst("If-None-Match")).isEqualTo("*");
             assertThat(complete.body()).contains("<Part><ETag>&quot;first&quot;</ETag><PartNumber>1</PartNumber></Part>"
                     + "<Part><ETag>&quot;second&quot;</ETag><PartNumber>2</PartNumber></Part>");
@@ -159,9 +178,26 @@ class R2UploadStorageTests {
             assertThat(URLDecoder.decode(download.url().getRawQuery(), StandardCharsets.UTF_8))
                     .contains("response-content-disposition=attachment", "notes.pdf");
 
+            script.add(ok("""
+                    <ListPartsResult><Key>uploads/opaque-neighbor</Key><UploadId>%s</UploadId>
+                    <IsTruncated>false</IsTruncated></ListPartsResult>
+                    """.formatted(LONG_ID)));
+            assertThatThrownBy(() -> storage.multipartExists(key, LONG_ID)).isInstanceOfSatisfying(
+                    UploadStorage.Rejected.class, error -> assertThat(error.failure()).isEqualTo(UploadStorage.Failure.PRECONDITION));
+            seen.remove();
+            script.add(ok("""
+                    <ListPartsResult><Key>uploads/opaque</Key><UploadId>listing-handle-b</UploadId>
+                    <IsTruncated>false</IsTruncated></ListPartsResult>
+                    """));
+            assertThatThrownBy(() -> storage.parts(key, LONG_ID)).isInstanceOfSatisfying(
+                    UploadStorage.Rejected.class, error -> assertThat(error.failure()).isEqualTo(UploadStorage.Failure.PRECONDITION));
+            seen.remove();
             script.add(new Reply(404, java.util.Map.of(), "<Error><Code>NoSuchUpload</Code></Error>"));
-            storage.abort(key, "multipart-a");
-            assertThat(seen.remove().uri().getQuery()).contains("uploadId=multipart-a");
+            assertThat(storage.multipartExists(key, LONG_ID)).isFalse();
+            assertThat(seen.remove().uri().getQuery()).contains("uploadId=" + LONG_ID);
+            script.add(new Reply(404, java.util.Map.of(), "<Error><Code>NoSuchUpload</Code></Error>"));
+            storage.abort(key, LONG_ID);
+            assertThat(seen.remove().uri().getQuery()).contains("uploadId=" + LONG_ID);
             script.add(new Reply(204, java.util.Map.of(), ""));
             storage.delete(key);
             assertThat(seen.remove().method()).isEqualTo("DELETE");

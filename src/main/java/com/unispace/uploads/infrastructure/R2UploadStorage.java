@@ -17,6 +17,7 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchUploadException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
@@ -43,7 +44,7 @@ final class R2UploadStorage implements UploadStorage, AutoCloseable {
 
     @Override
     public List<String> multipartUploads(String key) {
-        // Prefix narrows the listing. Exact equality is required before taking ownership of an upload ID.
+        // The listing is for inventory only. R2 can return a different handle from the creation response.
         return request(() -> client.listMultipartUploadsPaginator(r -> r.bucket(bucket).prefix(key))
                 .uploads().stream().filter(upload -> key.equals(upload.key())).map(upload -> upload.uploadId()).toList());
     }
@@ -69,8 +70,29 @@ final class R2UploadStorage implements UploadStorage, AutoCloseable {
     @Override
     public List<Part> parts(String key, String multipartId) {
         return request(() -> client.listPartsPaginator(r -> r.bucket(bucket).key(key).uploadId(multipartId))
-                .parts().stream().map(part -> new Part(part.partNumber(), part.size(), part.eTag(), part.lastModified()))
+                .stream().flatMap(page -> {
+                    verifyMultipartResponse(page, key, multipartId);
+                    return page.parts().stream();
+                }).map(part -> new Part(part.partNumber(), part.size(), part.eTag(), part.lastModified()))
                 .toList());
+    }
+
+    @Override
+    public boolean multipartExists(String key, String multipartId) {
+        try {
+            var response = request(() -> client.listParts(r -> r.bucket(bucket).key(key).uploadId(multipartId).maxParts(1)));
+            verifyMultipartResponse(response, key, multipartId);
+            return true;
+        } catch (Rejected failure) {
+            if (failure.failure() == Failure.MISSING_UPLOAD) return false;
+            throw failure;
+        }
+    }
+
+    private static void verifyMultipartResponse(ListPartsResponse response, String key, String multipartId) {
+        if (!key.equals(response.key()) || !multipartId.equals(response.uploadId())) {
+            throw new Rejected(Failure.PRECONDITION);
+        }
     }
 
     @Override

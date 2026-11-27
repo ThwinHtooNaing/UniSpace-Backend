@@ -1219,6 +1219,32 @@ class UploadLifecycleTests {
                         assertThat(failure.failure()).isEqualTo(ChannelService.Failure.CHANNEL_HAS_FILE_REFERENCES));
     }
 
+    @Test
+    void resumesAndAbortsUsingTheFullPersistedR2IdWhenInventoryHandlesChange() throws Exception {
+        String providerId = "A+z/0_=-".repeat(42) + "MiX%2F?";
+        storage.nextMultipartId = providerId;
+        storage.changingMultipartHandles = true;
+        var id = create(OWNER, SOURCE, "long-r2-id", "compatibility.pdf", PDF.length);
+        uploads.reconcile();
+        var durable = new UploadStore(db).find(id).orElseThrow();
+        assertThat(durable.state()).isEqualTo(State.UPLOADING);
+        assertThat(durable.multipartId()).hasSize(343).isEqualTo(providerId);
+        var firstListing = storage.multipartUploads(durable.objectKey());
+        assertThat(storage.multipartUploads(durable.objectKey())).isNotEqualTo(firstListing);
+
+        put(id, 1, PDF);
+        oldSnapshot(id);
+        var rebuilt = restarted();
+        assertThat(rebuilt.authorize(OWNER, id, 1).headers()).containsEntry("Content-Length",
+                List.of(Integer.toString(PDF.length)));
+        assertThat(rebuilt.get(OWNER, id).confirmedParts()).extracting(part -> part.partNumber()).containsExactly(1);
+        rebuilt.cancel(OWNER, id);
+        rebuilt.reconcile();
+        assertThat(storage.aborts.get()).isOne();
+        assertThat(storage.multipartUploads(durable.objectKey())).isEmpty();
+        assertThat(row(id).cleanupPending()).isFalse();
+    }
+
     private BigInteger ready(String token, String filename) {
         var id = create(OWNER, SOURCE, token, filename, PDF.length);
         uploads.reconcile();

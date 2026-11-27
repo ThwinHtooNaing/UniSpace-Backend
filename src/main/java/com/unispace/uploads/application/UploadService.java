@@ -21,7 +21,6 @@ import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -297,18 +296,22 @@ public class UploadService {
 
     private void initialize(Upload upload) {
         var storage = storage();
-        var existing = storage.multipartUploads(upload.objectKey());
-        String multipartId = existing.isEmpty() ? storage.initiate(upload.objectKey(), upload.mimeType()) : existing.getFirst();
-        if (multipartId == null || multipartId.isBlank() || multipartId.length() > 255) {
+        // A listing alone cannot establish ownership after an ambiguous creation response.
+        if (!storage.multipartUploads(upload.objectKey()).isEmpty()) {
+            throw new UploadStorage.Rejected(UploadStorage.Failure.PRECONDITION);
+        }
+        String multipartId = storage.initiate(upload.objectKey(), upload.mimeType());
+        if (!MultipartUploadId.isValid(multipartId)) {
             throw new UploadStorage.Rejected(UploadStorage.Failure.CONFIGURATION);
         }
-        existing.stream().distinct().filter(id -> !id.equals(multipartId))
-                .forEach(id -> storage.abort(upload.objectKey(), id));
         inTransaction(() -> {
             var current = locked(upload.id());
             if (current.state() == State.INITIATED) {
+                store.uploading(current, multipartId);
                 if (current.expired(store.now())) fail(current, Reason.EXPIRED);
-                else store.uploading(current, multipartId);
+            } else if (current.cleanupPending() && current.multipartId() == null) {
+                // Cancellation can commit while the provider is still creating the session.
+                store.recordMultipartForCleanup(current, multipartId);
             }
             return true;
         });
@@ -463,9 +466,8 @@ public class UploadService {
         if (candidate == null) return;
         String key = candidate.objectKey();
         var storage = storage();
-        var uploads = new HashSet<>(storage.multipartUploads(key));
-        if (candidate.multipartId() != null) uploads.add(candidate.multipartId());
-        for (String multipart : uploads) storage.abort(key, multipart);
+        String recordedId = candidate.multipartId();
+        if (recordedId != null && storage.multipartExists(key, recordedId)) storage.abort(key, recordedId);
         if (!storage.multipartUploads(key).isEmpty()) throw new UploadStorage.Rejected(UploadStorage.Failure.UNAVAILABLE);
         var object = storage.inspect(key);
         if (object.isPresent()) {

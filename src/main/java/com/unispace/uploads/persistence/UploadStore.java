@@ -134,6 +134,13 @@ public class UploadStore {
                 """, multipartId, decimal(upload.id())));
     }
 
+    public void recordMultipartForCleanup(Upload upload, String multipartId) {
+        expectOne(jdbc.update("""
+                UPDATE upload_sessions SET storage_upload_id=? WHERE id=? AND storage_upload_id IS NULL
+                AND state IN ('CANCELLED','FAILED')
+                """, multipartId, decimal(upload.id())));
+    }
+
     public void requestCompletion(Upload upload, AccessSession session) {
         expectOne(jdbc.update("""
                 UPDATE upload_sessions SET completion_session_id=?,

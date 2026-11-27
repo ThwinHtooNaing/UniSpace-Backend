@@ -1,0 +1,44 @@
+name: unispace-b10
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: unispace_b10
+      MYSQL_USER: unispace_b10_app
+      MYSQL_PASSWORD: ${B10_MYSQL_APP_PASSWORD:?Set B10_MYSQL_APP_PASSWORD privately}
+      MYSQL_ROOT_PASSWORD: ${B10_MYSQL_ROOT_PASSWORD:?Set B10_MYSQL_ROOT_PASSWORD privately}
+      MYSQL_ROOT_HOST: localhost
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h 127.0.0.1 -u "$${MYSQL_USER}" --database="$${MYSQL_DATABASE}" --execute="SELECT 1"'
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 20
+    ports:
+      - "127.0.0.1:3309:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+  clamav:
+    image: clamav/clamav:1.4
+    profiles: [scanner]
+    environment:
+      CLAMD_CONF_StreamMaxLength: 1000M
+      CLAMD_CONF_MaxFileSize: 1000M
+      CLAMD_CONF_MaxScanSize: 1900M
+      CLAMD_CONF_AlertExceedsMax: "yes"
+      CLAMD_CONF_AlertEncrypted: "yes"
+      CLAMD_CONF_MaxThreads: "2"
+      CLAMD_CONF_MaxScanTime: "90000"
+      FRESHCLAM_CHECKS: "4"
+    ports:
+      - "127.0.0.1:3311:3310"
+    volumes:
+      - clamav-signatures:/var/lib/clamav
+
+volumes:
+  mysql-data:
+  clamav-signatures:

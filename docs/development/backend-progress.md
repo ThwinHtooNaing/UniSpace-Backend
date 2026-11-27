@@ -56,6 +56,7 @@ Each MVP ID has one primary state. Partial features receive no tested-completion
 | B7 Files, Media and Trash | TESTED | B7 BACKEND COMPLETE. All 13 operations passed focused HTTP, MySQL and isolated storage verification. The full opt-in regression passed all 334 tests. Live provider and client acceptance remain open. |
 | B8 Notifications, push preferences and retention | TESTED | B8 PARTIAL. All seven notification and preference routes, current-recipient event delivery and ordinary retention passed verification. Push endpoints, durable push intent, destination integration and operator audit receipt disposition remain open. |
 | B9 Android Identity and Profile | TESTED | Current profile, role and membership reads, linked-provider status, transactional Google linking, and backend session restoration. FR-003 is DEFERRED and FR-167 remains open for dual-provider acceptance. |
+| B10 local backend activation | IMPLEMENTED | B10 PARTIAL. Persistent isolated MySQL 8.4.11, host and emulator HTTPS, local ClamAV, isolated live R2 and isolated Gmail registration OTP were verified. Physical Android LAN is deferred. Live Google and first-Admin acceptance remain open. [B10 deployment and evidence](b10-lan-development.md) |
 | Flutter Day 2 offline scope | IMPLEMENTED | User-reported offline checkpoint. Live backend integration is tracked separately. |
 
 ## API and test evidence
@@ -194,6 +195,26 @@ The November 27, 2026 full regression executed **355 tests, with 355 passed, 0 f
 
 OpenAPI 3.1 validation resolved **753 local references** and matched **68 implemented operations** to controller mappings. The 150 MVP IDs and primary owners still match B0-01 v0.2.1.
 
+### B10 local backend activation
+
+The November 27, 2026 focused run executed **17 tests, with 17 passed, 0 failures, 0 errors and 0 skips**. The final opt-in regression executed **356 tests, with 356 passed, 0 failures, 0 errors and 0 skips**. It retained every case in the 29 B9 suites and added one HTTPS profile case. The final run observed 28 dynamically assigned Testcontainers MySQL ports and completed within Surefire's fork shutdown deadline.
+
+The isolated persistent B10 MySQL 8.4.11 instance applied V1–V5 and retained migration history and verified schema constraints across the API restart. Migration SHA-256 hashes match the pre-B10 snapshot. The API serves loopback HTTPS using a configurable address and port. The Windows smoke check and a read-only Android emulator verified the certificate and the protected profile response. The physical phone test and Windows firewall rule are deferred. ClamAV passed live local clean, EICAR, timeout, unavailability and restart checks.
+
+The follow-up R2 configuration check loaded the ignored local credential file and received HTTP 200 from a signed `HeadBucket` request to `unispace-dev`. A fixture verified the launcher supplies the four R2 settings to the `lan-dev` process with uploads disabled. Both focused R2 adapter tests passed. Live fixture uploads, signed reads, publication and cleanup still require approval and end-to-end evidence.
+
+The approved R2 prefix returned empty object and multipart listings. The separate readiness test passed with disposable loopback MySQL, synthetic Student sessions, scoped in-memory storage and real local ClamAV. The full backend regression passed **356/356** with no failures, errors or skips. [Readiness command and evidence](b10-lan-development.md#isolated-r2-acceptance-readiness)
+
+Run-001 stopped on its first multipart initiation. The live R2 ID was 343 characters and exceeded the application's 255-character limit and database column. Zero parts and zero completed objects resulted. The separately authorized exact-session abort returned HTTP 204, and final prefix listings were empty. The post-attempt full regression passed **356/356** with zero failures, errors or skips. [Run-001 evidence and proposed compatibility fix](b10-lan-development.md#run-001-result-and-compatibility-proposal)
+
+The approved compatibility fix adds forward-only V6, validates and preserves complete IDs up to 1024 characters, and confirms the recorded key and ID through ListParts before aborting. The acceptance journal preserves the complete returned value before validation. Disposable MySQL passed fresh V1–V6 and populated V5-to-V6 verification. **80 focused tests and 374 full-regression tests passed**, with zero failures, errors or skips. All 356 baseline tests were retained. The fork shutdown warning occurred during connection pool shutdown after the tests. V1–V5 SHA-256 hashes match the pre-change snapshot. V6 rollout to persistent MySQL still requires separate approval.
+
+The separately approved Run-002 passed isolated live R2 acceptance. Disposable loopback MySQL applied V1–V6. The run preserved all four 343-character provider IDs and verified multipart resume, private downloads and Range, ClamAV outage and recovery, cancellation and exact-resource cleanup. The journal matched the approved budgets. Independent prefix listings found zero objects and zero incomplete multipart sessions after cleanup. The post-run regression passed **374/374** with zero failures, errors or skips. The fork shutdown dump confirmed that Spring was still waiting for Hikari during teardown after the tests. [Run-002 test and cleanup evidence](b10-lan-development.md#run-002-isolated-live-r2-acceptance)
+
+The isolated Gmail registration OTP pilot verified one approved university inbox delivery and successful code verification through the registration API with disposable MySQL V1–V6. Docker confirmed removal of the disposable container. [Gmail pilot evidence](b10-lan-development.md#isolated-gmail-registration-otp-pilot)
+
+**B10 PARTIAL.** Live Google, persistent institutional policy, new-device OTP and first-Admin workflows remain open. Normal uploads remain disabled. The OpenAPI 3.1 review blueprint validates and records the same 68 implemented operations. The B10 edit records deployment and client transport guidance. Requirements remain **131/150 implemented or better**, **112/150 tested** and **0/150 Flutter-integrated**. [B10 deployment, test evidence and remaining prerequisites](b10-lan-development.md)
+
 ## Operational policy seed prerequisite
 
 `InitialPolicySeedService` is available exclusively in a non-web Spring context. The future deployment adapter must derive its operator from authenticated deployment context and verify a change approval for the exact operation, reference, environment and requested policy. The policy digest is lower-case hex SHA-256 over UTF-8 bytes of `rsu.ac.th`, a newline, and the exact Student ID pattern. The production authority, actual approved pattern and institution-approved examples are pending.
@@ -232,7 +253,7 @@ The V3 guard serializes the grant. The role version, operator audit, receipt and
 | FR-117 | The system validates Student ID format and uniqueness before registration can continue. | TESTED | Pattern and uniqueness. OnboardingTests. |
 | FR-118 | Both Google and Apple users must provide a university organizational email address. | DESIGNED | Google path requires the institutional address. Apple branch pending. |
 | FR-119 | The system validates the organizational email against permitted university email domains. | TESTED | Exact domain allowlist. OnboardingTests. |
-| FR-120 | The system sends a verification code to the provided university email address. | TESTED | Registration OTP dispatch through the sender port. Controlled delivery in OnboardingTests. Live SMTP acceptance is pending. |
+| FR-120 | The system sends a verification code to the provided university email address. | TESTED | Controlled delivery in OnboardingTests and one successful live Gmail registration OTP delivery to the approved university inbox in isolated B10 acceptance. |
 | FR-121 | Users must enter a valid verification code to confirm ownership of that email address. | TESTED | Successful mailbox proof consumes the OTP. OnboardingTests. |
 | FR-122 | Users can request another code when the previous code expires or is not received, subject to security limits. | TESTED | Resend cooldown and replacement. OnboardingTests. |
 | FR-123 | Registration is completed only after the required profile information and university email verification succeed. | TESTED | Profile and email verification before activation. OnboardingTests. |

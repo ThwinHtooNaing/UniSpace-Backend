@@ -1,0 +1,30 @@
+server:
+  address: ${B10_API_BIND_ADDRESS:127.0.0.1}
+  port: ${B10_API_PORT:8443}
+  ssl:
+    enabled: true
+    enabled-protocols: TLSv1.3,TLSv1.2
+    key-store: ${B10_TLS_KEYSTORE}
+    key-store-type: PKCS12
+    key-store-password: ${B10_TLS_KEYSTORE_PASSWORD}
+
+spring:
+  datasource:
+    url: "jdbc:mysql://127.0.0.1:3309/unispace_b10?createDatabaseIfNotExist=false&sslMode=REQUIRED&connectionTimeZone=%2B00:00&forceConnectionTimeZoneToSession=true"
+    username: unispace_b10_app
+    password: ${B10_MYSQL_APP_PASSWORD}
+  flyway:
+    enabled: ${B10_FLYWAY_ENABLED:false}
+    validate-on-migrate: true
+  devtools:
+    restart:
+      enabled: false
+    livereload:
+      enabled: false
+
+unispace:
+  uploads:
+    enabled: ${B10_UPLOADS_ENABLED:false}
+    clamd:
+      host: 127.0.0.1
+      port: 3311

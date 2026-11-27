@@ -33,6 +33,7 @@ final class UploadTestFixtures {
         final AtomicInteger completions = new AtomicInteger();
         final AtomicInteger aborts = new AtomicInteger();
         final AtomicInteger deletions = new AtomicInteger();
+        final AtomicInteger multipartListings = new AtomicInteger();
         final AtomicBoolean failList = new AtomicBoolean();
         final AtomicBoolean failSignature = new AtomicBoolean();
         final AtomicBoolean failAbort = new AtomicBoolean();
@@ -43,6 +44,8 @@ final class UploadTestFixtures {
         volatile Gate inspectGate;
         volatile Gate deleteGate;
         volatile Gate abortGate;
+        volatile String nextMultipartId;
+        volatile boolean changingMultipartHandles;
 
         private record Body(Part metadata, byte[] bytes) {}
         private record Multipart(String id, String mime, Map<Integer, Body> parts) {}
@@ -51,7 +54,7 @@ final class UploadTestFixtures {
         void reset() {
             pending.clear();
             objects.clear();
-            for (var counter : List.of(initiations, listings, signatures, completions, aborts, deletions)) {
+            for (var counter : List.of(initiations, listings, signatures, completions, aborts, deletions, multipartListings)) {
                 counter.set(0);
             }
             for (var flag : List.of(failList, failSignature, failAbort, failComplete,
@@ -59,11 +62,16 @@ final class UploadTestFixtures {
             abortGate = null;
             inspectGate = null;
             deleteGate = null;
+            nextMultipartId = null;
+            changingMultipartHandles = false;
         }
 
         @Override
         public synchronized String initiate(String key, String mimeType) {
-            var result = new Multipart("fixture-upload-" + initiations.incrementAndGet(), mimeType, new TreeMap<>());
+            int number = initiations.incrementAndGet();
+            String id = nextMultipartId;
+            nextMultipartId = null;
+            var result = new Multipart(id == null ? "fixture-upload-" + number : id, mimeType, new TreeMap<>());
             if (pending.putIfAbsent(key, result) != null) throw new Rejected(Failure.PRECONDITION);
             return result.id();
         }
@@ -71,7 +79,14 @@ final class UploadTestFixtures {
         @Override
         public List<String> multipartUploads(String key) {
             var upload = pending.get(key);
-            return upload == null ? List.of() : List.of(upload.id());
+            return upload == null ? List.of()
+                    : List.of(changingMultipartHandles ? "fixture-listing-" + multipartListings.incrementAndGet() : upload.id());
+        }
+
+        @Override
+        public boolean multipartExists(String key, String multipartId) {
+            var upload = pending.get(key);
+            return upload != null && upload.id().equals(multipartId);
         }
 
         @Override

@@ -11,7 +11,10 @@ info:
     errors use no-store.
 servers:
 - url: /api/v1
-  description: Set the deployment origin in Flutter.
+  description: Set the deployment HTTPS origin in Flutter. For B10 use the current approved Wi-Fi
+    address for physical Android, or 10.0.2.2 for an emulator with the backend bound to host loopback.
+    Use the configured API port, which defaults to 8443. The Android debug client must trust the
+    development certificate chain and the certificate SAN must match its selected host.
 tags:
 - name: Google provider
 - name: Onboarding
@@ -27,6 +30,9 @@ tags:
 x-flutter-integration:
 - Use TLS and keep credentials in secure storage. Exclude bearer tokens, refresh credentials and OTP values
   from logs, analytics and crash reports.
+- Set the debug API base URL per run using the selected HTTPS origin and the /api/v1 prefix. Use the LAN
+  deployment guide for local trust and service activation. Live provider and Android transport acceptance
+  are separate gates.
 - Persist the current replacement refresh token before releasing waiters. Serialize refresh per session. If
   rotation has an ambiguous result, reauthenticate instead of resending a spent token.
 - Keep access and restricted flow tokens separate. Use explicit JSON with only documented fields. Treat challenge

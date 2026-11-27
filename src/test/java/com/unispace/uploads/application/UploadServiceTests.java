@@ -201,6 +201,7 @@ class UploadServiceTests {
         when(store.due(10)).thenReturn(List.of(UPLOAD));
         when(storage.multipartUploads(KEY)).thenThrow(new UploadStorage.Rejected(UploadStorage.Failure.UNAVAILABLE))
                 .thenReturn(List.of());
+        when(storage.multipartExists(KEY, MULTIPART)).thenReturn(true, false, false);
         service.reconcile();
         verify(store).defer(upload, null, NOW.plusSeconds(5));
         when(storage.inspect(KEY)).thenReturn(Optional.of(new UploadStorage.Metadata(
@@ -214,6 +215,57 @@ class UploadServiceTests {
         verify(store).detach(upload);
         verify(audit).recordUploadWorkflow(eq(AuditWriter.UploadWorkflowAction.UPLOAD_CLEANUP_CONFIRMED),
                 eq(UPLOAD), eq(OWNER.userId()), any());
+    }
+
+    @Test
+    void cancellationAbortsOnlyTheRecordedIdAndLeavesUnconfirmedInventoryPending() {
+        var upload = fixture(State.CANCELLED, NOW, NOW.plusSeconds(1200));
+        select(upload);
+        when(store.due(10)).thenReturn(List.of(UPLOAD));
+        when(storage.multipartExists(KEY, MULTIPART)).thenReturn(true);
+        when(storage.multipartUploads(KEY)).thenReturn(List.of("unconfirmed-handle"));
+
+        service.reconcile();
+
+        var order = inOrder(storage);
+        order.verify(storage).multipartExists(KEY, MULTIPART);
+        order.verify(storage).abort(KEY, MULTIPART);
+        order.verify(storage).multipartUploads(KEY);
+        order.verifyNoMoreInteractions();
+        verify(store, never()).detach(any());
+        verify(store).defer(upload, null, NOW.plusSeconds(5));
+    }
+
+    @Test
+    void initializationDoesNotAdoptOrAbortSessionsFromAListingAfterAnAmbiguousCreate() {
+        var upload = fixture(State.INITIATED, NOW, NOW.plusSeconds(1200));
+        select(upload);
+        when(store.due(10)).thenReturn(List.of(UPLOAD));
+        when(storage.multipartUploads(KEY)).thenReturn(List.of("only-listed-handle"));
+
+        service.reconcile();
+
+        verify(storage).multipartUploads(KEY);
+        verifyNoMoreInteractions(storage);
+        verify(store, never()).uploading(any(), anyString());
+        verify(store).defer(upload, Reason.STORAGE_UNAVAILABLE, NOW.plusSeconds(5));
+    }
+
+    @Test
+    void recordsTheFullNewIdForCleanupWhenCancellationCommitsWhileCreationIsInFlight() {
+        var initiated = fixture(State.INITIATED, NOW, NOW.plusSeconds(1200), null);
+        var cancelled = fixture(State.CANCELLED, NOW, NOW.plusSeconds(1200), null);
+        String id = "A+z/0_=-".repeat(42) + "MiX%2F?";
+        when(store.find(UPLOAD)).thenReturn(Optional.of(initiated));
+        when(store.lock(UPLOAD)).thenReturn(Optional.of(initiated), Optional.of(cancelled));
+        when(store.due(10)).thenReturn(List.of(UPLOAD));
+        when(storage.initiate(KEY, "application/pdf")).thenReturn(id);
+
+        service.reconcile();
+
+        verify(store).recordMultipartForCleanup(cancelled, id);
+        verify(store, never()).uploading(any(), anyString());
+        verify(storage, never()).abort(anyString(), anyString());
     }
 
     private void ready(Upload upload) {
@@ -230,8 +282,12 @@ class UploadServiceTests {
     }
 
     private static Upload fixture(State state, Instant due, Instant expiry) {
+        return fixture(state, due, expiry, MULTIPART);
+    }
+
+    private static Upload fixture(State state, Instant due, Instant expiry, String multipartId) {
         return new Upload(UPLOAD, FILE, OWNER.userId(), CHANNEL, CHANNEL, INTENT.fingerprint(CHANNEL),
-                new UploadRules.Plan(CONTENT.length, UploadRules.PART_SIZE), state, KEY, MULTIPART, expiry,
+                new UploadRules.Plan(CONTENT.length, UploadRules.PART_SIZE), state, KEY, multipartId, expiry,
                 state == State.COMPLETED ? NOW : null, due, 0, OWNER.sessionId(), null, NOW.minusSeconds(10),
                 "lecture.pdf", "PDF", "application/pdf", "PROCESSING", null);
     }
