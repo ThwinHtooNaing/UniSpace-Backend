@@ -1,6 +1,7 @@
 package com.unispace.infrastructure.security;
 
 import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.unispace.administration.application.RoleManagementService;
 import com.unispace.administration.application.RoleRequestService;
@@ -11,6 +12,8 @@ import com.unispace.channel.persistence.ChannelStore;
 import com.unispace.identity.application.AuthenticationStateService.AccessSession;
 import com.unispace.identity.application.AuthenticationStateService.Role;
 import com.unispace.infrastructure.outbox.OutboxWorker;
+import com.unispace.infrastructure.outbox.PushOutboxWorker;
+import com.unispace.notification.application.PushGateway;
 import com.unispace.notification.application.NotificationOutbox;
 import com.unispace.notification.application.NotificationOutbox.Kind;
 import com.unispace.notification.application.NotificationOutbox.Notice;
@@ -19,8 +22,11 @@ import com.unispace.notification.application.NotificationService.Category;
 import com.unispace.notification.persistence.NotificationRetention;
 import java.math.BigInteger;
 import java.nio.file.Path;
+import java.security.Signature;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
@@ -38,6 +44,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -49,12 +56,16 @@ import org.springframework.web.context.WebApplicationContext;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
+import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -68,6 +79,8 @@ class NotificationTests {
     private static final String BADGE = INBOX + "/unread-count";
     private static final String MARK_ALL = INBOX + "/mark-all-read";
     private static final String PREFERENCES = "/api/v1/me/notification-preferences";
+    private static final String PUSH = "/api/v1/me/push-endpoint";
+    private static final JsonMapper JSON = new JsonMapper();
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
     @TempDir static Path keys;
 
@@ -78,6 +91,8 @@ class NotificationTests {
     @Autowired NotificationService notifications;
     @MockitoSpyBean NotificationOutbox outbox;
     @Autowired OutboxWorker worker;
+    @Autowired PushOutboxWorker pushWorker;
+    @MockitoBean PushGateway gateway;
     @Autowired NotificationRetention inboxRetention;
     @Autowired AuditRetention auditRetention;
     @Autowired ChannelService channels;
@@ -86,6 +101,7 @@ class NotificationTests {
     @MockitoSpyBean ChannelStore channelStore;
     private MockMvc http;
     private TransactionTemplate transaction;
+    private ECKey deviceKey;
 
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry properties) throws Exception {
@@ -101,20 +117,23 @@ class NotificationTests {
         properties.add("unispace.jwt.keys.kid", jwt.keys()::kid);
         properties.add("unispace.jwt.keys.signing", jwt.keys()::signing);
         properties.add("unispace.jwt.keys.verification", jwt.keys()::verification);
+        properties.add("unispace.push.token-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
     }
 
     @BeforeEach
     void fixtures() throws Exception {
         http = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
         transaction = new TransactionTemplate(transactions);
-        for (String table : List.of("notifications", "notification_preferences", "outbox_events", "audit_events",
+        for (String table : List.of("push_endpoint_challenges", "device_push_endpoints", "push_token_owners",
+                "notifications", "notification_preferences", "outbox_events", "audit_events",
                 "membership_requests", "role_requests")) db.update("DELETE FROM " + table);
         db.update("UPDATE channels SET owner_user_id=NULL");
         for (String table : List.of("channel_memberships", "channels", "auth_sessions", "auth_flows",
                 "provider_auth_challenges", "trusted_devices", "provider_identities", "users")) {
             db.update("DELETE FROM " + table);
         }
-        var key = new ECKeyGenerator(Curve.P_256).generate().toPublicJWK();
+        deviceKey = new ECKeyGenerator(Curve.P_256).generate();
+        var key = deviceKey.toPublicJWK();
         var thumbprint = HexFormat.of().formatHex(key.computeThumbprint().decode());
         for (int user = 1; user <= 6; user++) {
             db.update("""
@@ -134,6 +153,77 @@ class NotificationTests {
                     VALUES (?,?,?,SHA2(?,256),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 DAY)
                     """, user, user, user, "notification-session-" + user);
         }
+    }
+
+    @Test
+    void pushRequiresBoundProofAndOptInAndRevokesInvalidTokensAfterRetry() throws Exception {
+        String token = "fixture-fcm:registration-token";
+        api(3, post(PUSH + "/challenge"), JSON.writeValueAsString(Map.of("token", token, "permissionGranted", false)))
+                .andExpect(status().isBadRequest());
+        String proof = pushProof(3, token);
+        api(4, put(PUSH), proof).andExpect(status().isForbidden());
+        api(3, put(PUSH), proof).andExpect(status().isNoContent());
+        api(3, put(PUSH), proof).andExpect(status().isForbidden());
+        api(4, put(PUSH), pushProof(4, token)).andExpect(status().isConflict());
+        assertThat(db.queryForObject("SELECT HEX(token_ciphertext) FROM device_push_endpoints", String.class))
+                .doesNotContain(HexFormat.of().withUpperCase().formatHex(token.getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+
+        enqueue(Kind.ROLE_CHANGED, 3, 3);
+        assertThat(worker.processNext()).isTrue();
+        assertThat(pushWorker.processNext()).isFalse();
+        verifyNoInteractions(gateway);
+
+        api(3, put(PREFERENCES + "/ROLE_UPDATES"), "{\"pushEnabled\":true}").andExpect(status().isOk());
+        enqueue(Kind.ROLE_CHANGED, 3, 3);
+        assertThat(worker.processNext()).isTrue();
+        var reference = db.queryForObject("SELECT BIN_TO_UUID(push_reference) FROM notifications ORDER BY id DESC LIMIT 1", String.class);
+        api(3, get(INBOX + "/" + reference + "/destination")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.type").value("PROFILE"));
+        api(4, get(INBOX + "/" + reference + "/destination")).andExpect(status().isNotFound());
+        when(gateway.send(token, reference)).thenReturn(new PushGateway.Result(PushGateway.Outcome.RETRY, 120),
+                new PushGateway.Result(PushGateway.Outcome.INVALID_TOKEN));
+        assertThat(pushWorker.processNext()).isTrue();
+        assertThat(db.queryForObject("""
+                SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(6),next_attempt_at)
+                FROM outbox_events WHERE event_type='DEVICE_PUSH' AND status='PENDING'
+                """, Long.class)).isBetween(110L, 120L);
+        db.update("UPDATE outbox_events SET next_attempt_at=UTC_TIMESTAMP(6) WHERE event_type='DEVICE_PUSH'");
+        assertThat(pushWorker.processNext()).isTrue();
+        verify(gateway, org.mockito.Mockito.times(2)).send(token, reference);
+        assertThat(db.queryForObject("SELECT OCTET_LENGTH(token_ciphertext) FROM device_push_endpoints WHERE revoked_at IS NOT NULL",
+                Integer.class)).isZero();
+        api(3, get(INBOX)).andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(2));
+    }
+
+    @Test
+    void replacementAndSignOutSuppressQueuedPushWhileInboxStaysAvailable() throws Exception {
+        api(3, put(PUSH), pushProof(3, "fixture-first-token")).andExpect(status().isNoContent());
+        api(3, put(PREFERENCES + "/ROLE_UPDATES"), "{\"pushEnabled\":true}").andExpect(status().isOk());
+        enqueue(Kind.ROLE_CHANGED, 3, 3);
+        assertThat(worker.processNext()).isTrue();
+        api(3, put(PUSH), pushProof(3, "fixture-successor")).andExpect(status().isNoContent());
+        api(4, put(PUSH), pushProof(4, "fixture-first-token")).andExpect(status().isConflict());
+        assertThat(pushWorker.processNext()).isTrue();
+        verifyNoInteractions(gateway);
+        enqueue(Kind.ROLE_CHANGED, 3, 3);
+        assertThat(worker.processNext()).isTrue();
+        api(3, post("/api/v1/auth/sign-out")).andExpect(status().isNoContent());
+        assertThat(pushWorker.processNext()).isTrue();
+        verifyNoInteractions(gateway);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM notifications", Integer.class)).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM device_push_endpoints WHERE revoked_at IS NOT NULL", Integer.class)).isOne();
+    }
+
+    private String pushProof(int user, String token) throws Exception {
+        var challenge = JSON.readTree(api(user, post(PUSH + "/challenge"),
+                JSON.writeValueAsString(Map.of("token", token, "permissionGranted", true)))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString());
+        var signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(deviceKey.toECPrivateKey());
+        signer.update(Base64.getUrlDecoder().decode(challenge.get("payload").asString()));
+        return JSON.writeValueAsString(Map.of("token", token, "permissionGranted", true,
+                "challengeId", challenge.get("challengeId").asString(),
+                "signature", Base64.getUrlEncoder().withoutPadding().encodeToString(signer.sign())));
     }
 
     @Test
@@ -317,7 +407,15 @@ class NotificationTests {
         drain();
         assertThat(recipients(Kind.CHANNEL_MEMBERSHIP_REQUESTED)).containsExactly(4);
         assertThat(recipients(Kind.CHANNEL_OWNER_ASSIGNED)).containsExactly(4);
+        String reference = db.queryForObject("""
+                SELECT BIN_TO_UUID(push_reference) FROM notifications
+                WHERE user_id=4 AND notification_type='CHANNEL_MEMBERSHIP_REQUESTED'
+                """, String.class);
+        api(4, get(INBOX + "/" + reference + "/destination")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.type").value("CHANNEL_REQUEST_REVIEW"))
+                .andExpect(jsonPath("$.channelId").value(channel.toString()));
         channels.decide(session(4), channel, pending.id(), false);
+        api(4, get(INBOX + "/" + reference + "/destination")).andExpect(status().isNotFound());
         drain();
         assertThat(recipients(Kind.MEMBERSHIP_REQUEST_DECIDED)).containsExactly(4, 5);
     }

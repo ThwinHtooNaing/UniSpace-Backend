@@ -118,6 +118,7 @@ class AdministrationPersistenceTests {
         db.update("DELETE FROM notifications");
         db.update("DELETE FROM outbox_events");
         db.update("DELETE FROM audit_events");
+        db.update("DELETE FROM operator_receipts");
         db.update("DELETE FROM institutional_policies");
         db.update("UPDATE administration_guard SET policy_seed_operation_id=NULL,policy_seeded_at=NULL");
         db.update("DELETE FROM users");
@@ -356,7 +357,7 @@ class AdministrationPersistenceTests {
         var original = db.queryForMap("SELECT * FROM notifications");
         expireClaim();
         assertThat(worker.processNext()).isTrue();
-        assertThat(db.queryForMap("SELECT * FROM notifications")).isEqualTo(original);
+        assertThat(db.queryForMap("SELECT * FROM notifications")).usingRecursiveComparison().isEqualTo(original);
         assertThat(outboxStatus()).isEqualTo("DONE");
     }
 

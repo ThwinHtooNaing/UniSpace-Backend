@@ -9,6 +9,8 @@ import com.unispace.identity.persistence.OnboardingRepository;
 import com.unispace.identity.persistence.OnboardingRepository.Profile;
 import java.math.BigInteger;
 import java.security.MessageDigest;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.ObjectProvider;
@@ -19,7 +21,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class OnboardingService {
-    public record Progress(String accountStatus, String nextAction, Profile profile, String universityEmailMasked) {}
+    public record Progress(String accountStatus, String nextAction, Profile profile, String universityEmailMasked,
+                           ActiveOtpChallenge activeOtpChallenge, Integer resendAfterSeconds) {}
+    public record ActiveOtpChallenge(String challengeId, Instant expiresAt, int remainingAttempts) {}
     public record IssuedCode(String challengeId, String maskedEmail, int expiresInSeconds, int resendAfterSeconds) {}
     public record VerifiedEmail(String accountStatus, boolean emailVerified, String nextAction) {}
 
@@ -36,6 +40,7 @@ public class OnboardingService {
     }
 
     private static final String PURPOSE = "REGISTRATION";
+    private static final int MAX_ATTEMPTS = 5;
     private static final Pattern EMAIL = Pattern.compile(
             "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
             + UniversityEmailDomain.SYNTAX);
@@ -118,7 +123,7 @@ public class OnboardingService {
         Failure failure = transaction.execute(status -> {
             requireEmailStep(lockStep(flow));
             var challenge = store.challenge(flow, PURPOSE, id).orElseThrow(() -> new Rejected(Failure.OTP_INVALID));
-            if (challenge.attempts() >= 5) return Failure.OTP_ATTEMPTS_EXCEEDED;
+            if (challenge.attempts() >= MAX_ATTEMPTS) return Failure.OTP_ATTEMPTS_EXCEEDED;
             if (challenge.invalidated() || challenge.consumed() || challenge.digest().length != 32) {
                 return Failure.OTP_INVALID;
             }
@@ -127,7 +132,7 @@ public class OnboardingService {
             if (!MessageDigest.isEqual(challenge.digest(), codes.digest(key, flow, id, challenge.email(), code))) {
                 int attempts = challenge.attempts() + 1;
                 store.recordFailure(id, attempts, now);
-                return attempts == 5 ? Failure.OTP_ATTEMPTS_EXCEEDED : Failure.OTP_INVALID;
+                return attempts == MAX_ATTEMPTS ? Failure.OTP_ATTEMPTS_EXCEEDED : Failure.OTP_INVALID;
             }
 
             var rules = rules();
@@ -159,9 +164,18 @@ public class OnboardingService {
     }
 
     private Progress progress(RegistrationFlow flow, FlowStep step) {
-        String accountStatus = step == FlowStep.PROFILE_REQUIRED ? "PENDING_PROFILE" : "PENDING_EMAIL_VERIFICATION";
-        return new Progress(accountStatus, step.name(), store.profile(flow.userId()),
-                store.pendingEmail(flow.userId()).map(OnboardingService::mask).orElse(null));
+        var profile = store.profile(flow.userId());
+        if (step == FlowStep.PROFILE_REQUIRED) {
+            return new Progress("PENDING_PROFILE", step.name(), profile, null, null, null);
+        }
+        var now = store.now();
+        var email = store.pendingEmail(flow, now).orElse(null);
+        var active = step == FlowStep.EMAIL_VERIFICATION_REQUIRED && email != null && email.active()
+                ? new ActiveOtpChallenge(email.id().toString(), email.expiresAt().toInstant(ZoneOffset.UTC),
+                MAX_ATTEMPTS - email.attempts()) : null;
+        var next = active == null ? FlowStep.EMAIL_REQUIRED : FlowStep.EMAIL_VERIFICATION_REQUIRED;
+        return new Progress("PENDING_EMAIL_VERIFICATION", next.name(), profile,
+                email == null ? null : mask(email.email()), active, store.resendAfterSeconds(flow.userId(), PURPOSE, now));
     }
 
     private Rules rules() {

@@ -92,6 +92,31 @@ class GoogleAuthenticationTests {
     void setup() {
         http = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
         subject = UUID.randomUUID().toString();
+        db.update("DELETE FROM public_challenge_buckets");
+    }
+
+    @Test
+    void publicChallengesEnforceBothBucketsAndIgnoreUntrustedForwardedAddresses() throws Exception {
+        long current = db.queryForObject("SELECT FLOOR(UNIX_TIMESTAMP()/60)", Long.class);
+        for (long bucket = current; bucket <= current + 1; bucket++) {
+            db.update("INSERT INTO public_challenge_buckets VALUES (?,UNHEX(SHA2('192.0.2.5',256)),20)", bucket);
+        }
+        long before = db.queryForObject("SELECT COUNT(*) FROM provider_auth_challenges", Long.class);
+        http.perform(publicChallenge("192.0.2.5").header("X-UniSpace-Client-IP", "192.0.2.6")
+                        .header("X-Forwarded-For", "192.0.2.7"))
+                .andExpect(status().isTooManyRequests()).andExpect(header().exists("Retry-After"))
+                .andExpect(jsonPath("$.code").value("AUTH_CHALLENGE_RATE_LIMITED"));
+        http.perform(publicChallenge("192.0.2.6")).andExpect(status().isCreated());
+        for (long bucket = current; bucket <= current + 1; bucket++) {
+            db.update("INSERT INTO public_challenge_buckets VALUES (?,X'',300) ON DUPLICATE KEY UPDATE issued=300", bucket);
+        }
+        http.perform(publicChallenge("192.0.2.7")).andExpect(status().isTooManyRequests());
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM provider_auth_challenges", Long.class)).isEqualTo(before + 1);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder publicChallenge(String address) {
+        return post(CHALLENGES).contentType(MediaType.APPLICATION_JSON).content("{\"provider\":\"GOOGLE\"}")
+                .with(request -> { request.setRemoteAddr(address); return request; });
     }
 
     @Test
@@ -110,6 +135,11 @@ class GoogleAuthenticationTests {
                 .andExpect(jsonPath("$.refreshToken").doesNotExist()));
         var jwt = tokens.verify(response.get("flowToken").asString());
         assertThat(jwt.kind()).isEqualTo(UniSpaceJwtService.Kind.FLOW);
+        assertThat(db.queryForObject("""
+                SELECT details->>'$.outcome'='ACCEPTED' AND JSON_LENGTH(details)=1
+                    AND occurred_at+INTERVAL 365 DAY=retention_until
+                FROM audit_events WHERE action='AUTH_PROVIDER_EXCHANGE' ORDER BY id DESC LIMIT 1
+                """, Boolean.class)).isTrue();
         assertThat(db.queryForMap("""
                 SELECT u.role, u.first_name, u.university_email, u.email_verified_at, f.flow_jti_digest,
                        p.challenge_id_digest, p.nonce_digest, p.consumed_at,

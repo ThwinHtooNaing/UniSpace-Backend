@@ -143,6 +143,7 @@ public class JdbcAuditWriter implements AuditWriter {
     @Transactional(propagation = Propagation.MANDATORY)
     public void recordInitialPolicySeed(OperatorAttribution operator, BigInteger policyId, UUID operationId,
                                         String policyDigest) {
+        saveReceipt("INITIAL_POLICY_SEEDED", operator, operationId, policyId, policyDigest);
         jdbc.update("""
                 INSERT INTO audit_events (actor_user_id,action,target_type,target_id,details,correlation_id,
                                           occurred_at,retention_until)
@@ -159,13 +160,10 @@ public class JdbcAuditWriter implements AuditWriter {
     public boolean matchesInitialPolicySeed(OperatorAttribution operator, UUID operationId, String policyDigest) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (
-                    SELECT 1 FROM audit_events
-                    WHERE actor_user_id IS NULL AND action='INITIAL_POLICY_SEEDED'
-                      AND target_type='INSTITUTIONAL_POLICY' AND correlation_id=?
-                      AND CAST(details->>'$.operatorIssuer' AS BINARY)=CAST(? AS BINARY)
-                      AND CAST(details->>'$.operatorSubject' AS BINARY)=CAST(? AS BINARY)
-                      AND CAST(details->>'$.changeReference' AS BINARY)=CAST(? AS BINARY)
-                      AND CAST(details->>'$.policyDigest' AS BINARY)=CAST(? AS BINARY)
+                    SELECT 1 FROM operator_receipts
+                    WHERE kind='INITIAL_POLICY_SEEDED' AND operation_id=? AND operator_issuer=CAST(? AS BINARY)
+                      AND operator_subject=CAST(? AS BINARY) AND change_reference=CAST(? AS BINARY)
+                      AND effect_digest=?
                 )
                 """, Boolean.class, operationId.toString(), operator.issuer(), operator.subject(),
                 operator.changeReference(), policyDigest));
@@ -175,6 +173,7 @@ public class JdbcAuditWriter implements AuditWriter {
     @Transactional(propagation = Propagation.MANDATORY)
     public void recordFirstAdminProvisioned(OperatorAttribution operator, BigInteger userId, UUID operationId,
                                             BigInteger roleVersion, String nominationDigest) {
+        saveReceipt("FIRST_ADMIN_PROVISIONED", operator, operationId, userId, nominationDigest);
         jdbc.update("""
                 INSERT INTO audit_events (actor_user_id,action,target_type,target_id,details,correlation_id,
                                           occurred_at,retention_until)
@@ -192,15 +191,21 @@ public class JdbcAuditWriter implements AuditWriter {
                                                 String nominationDigest) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (
-                    SELECT 1 FROM audit_events
-                    WHERE actor_user_id IS NULL AND action='FIRST_ADMIN_PROVISIONED'
-                      AND target_type='USER' AND target_id=? AND correlation_id=?
-                      AND CAST(details->>'$.operatorIssuer' AS BINARY)=CAST(? AS BINARY)
-                      AND CAST(details->>'$.operatorSubject' AS BINARY)=CAST(? AS BINARY)
-                      AND CAST(details->>'$.changeReference' AS BINARY)=CAST(? AS BINARY)
-                      AND CAST(details->>'$.nominationDigest' AS BINARY)=CAST(? AS BINARY)
+                    SELECT 1 FROM operator_receipts WHERE kind='FIRST_ADMIN_PROVISIONED'
+                      AND target_id=? AND operation_id=? AND operator_issuer=CAST(? AS BINARY)
+                      AND operator_subject=CAST(? AS BINARY) AND change_reference=CAST(? AS BINARY)
+                      AND effect_digest=?
                 )
                 """, Boolean.class, userId.toString(), operationId.toString(), operator.issuer(), operator.subject(),
                 operator.changeReference(), nominationDigest));
+    }
+
+    private void saveReceipt(String kind, OperatorAttribution operator, UUID operationId, BigInteger target,
+                             String digest) {
+        jdbc.update("""
+                INSERT INTO operator_receipts (kind,operation_id,target_id,operator_issuer,operator_subject,
+                                               change_reference,effect_digest) VALUES (?,?,?,?,?,?,?)
+                """, kind, operationId.toString(), target.toString(), operator.issuer(), operator.subject(),
+                operator.changeReference(), digest);
     }
 }

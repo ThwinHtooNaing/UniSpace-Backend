@@ -1,15 +1,27 @@
 package com.unispace.administration;
 
 import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import com.unispace.administration.application.FirstAdminApprovalAuthority;
 import com.unispace.administration.application.FirstAdminApprovalAuthority.ApprovedGrant;
 import com.unispace.administration.application.FirstAdminApprovalAuthority.Nomination;
 import com.unispace.administration.application.FirstAdminCandidateCheck;
 import com.unispace.administration.application.FirstAdminProvisioningService;
 import com.unispace.administration.application.FirstAdminProvisioningService.Result;
+import com.unispace.administration.application.InitialPolicySeedService;
+import com.unispace.administration.application.PolicySeedApprovalAuthority;
 import com.unispace.administration.application.PolicySeedApprovalAuthority.Operator;
+import com.unispace.administration.infrastructure.OperatorCommand;
 import com.unispace.administration.persistence.FirstAdminGrantStore;
+import com.unispace.administration.persistence.InitialPolicySeedStore;
 import com.unispace.audit.application.AuditWriter;
 import com.unispace.identity.application.AuthenticationStateService;
 import com.unispace.identity.application.AuthenticationStateService.Role;
@@ -18,7 +30,11 @@ import com.unispace.notification.application.NotificationOutbox;
 import com.unispace.notification.application.NotificationOutbox.Kind;
 import com.unispace.notification.application.NotificationOutbox.Notice;
 import java.math.BigInteger;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.Date;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
@@ -29,13 +45,16 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -67,6 +86,7 @@ class FirstAdminProvisioningTests {
 
     @Autowired FirstAdminProvisioningService service;
     @Autowired FirstAdminGrantStore store;
+    @Autowired InitialPolicySeedStore policyStore;
     @Autowired FirstAdminCandidateCheck candidates;
     @Autowired AuditWriter audit;
     @Autowired NotificationOutbox notices;
@@ -89,10 +109,66 @@ class FirstAdminProvisioningTests {
         properties.add("spring.flyway.password", MYSQL::getPassword);
     }
 
+    @Test
+    void approvedNonWebCommandSeedsPolicyThenGrantsTheEligibleNomination(@TempDir Path directory) throws Exception {
+        var key = new RSAKeyGenerator(3072).keyID("operator-fixture").generate();
+        var publicKeys = Files.writeString(directory.resolve("verification.json"), new JWKSet(key.toPublicJWK()).toString());
+        var assertion = directory.resolve("approval");
+        var properties = new MockEnvironment().withProperty("unispace.operator.issuer", OPERATOR.issuer())
+                .withProperty("unispace.operator.target", "disposable")
+                .withProperty("unispace.operator.verification-jwks", publicKeys.toString())
+                .withProperty("unispace.operator.approval-file", assertion.toString())
+                .withProperty("unispace.operator.designated-email", email)
+                .withProperty("unispace.operator.student-id-pattern", "ST[0-9]{4}");
+        var authorities = new StaticListableBeanFactory();
+        var operations = new StaticListableBeanFactory();
+        var command = new OperatorCommand(properties, operations.getBeanProvider(InitialPolicySeedService.class),
+                operations.getBeanProvider(FirstAdminProvisioningService.class));
+        authorities.addBean("approval", command);
+        operations.addBean("policy", new InitialPolicySeedService(authorities.getBeanProvider(PolicySeedApprovalAuthority.class),
+                policyStore, audit, transactions));
+        operations.addBean("admin", new FirstAdminProvisioningService(authorities.getBeanProvider(FirstAdminApprovalAuthority.class),
+                store, candidates, audit, notices, transactions));
+        var args = new DefaultApplicationArguments();
+        var seed = UUID.randomUUID();
+        String digest = db.queryForObject("SELECT SHA2(?,256)", String.class, "rsu.ac.th\nST[0-9]{4}");
+        try {
+            approve(assertion, key, "INITIAL_POLICY_SEEDED", seed, "disposable", "policyDigest", digest);
+            command.run(args);
+            assertThat(db.queryForObject("SELECT student_id_pattern FROM institutional_policies", String.class)).isEqualTo("ST[0-9]{4}");
+            approve(assertion, key, "FIRST_ADMIN_PROVISIONED", nomination.operationId(), "wrong-target",
+                    "userId", nomination.userId().toString(), "sessionId", nomination.sessionId().toString());
+            assertThatThrownBy(() -> command.run(args)).isInstanceOf(SecurityException.class);
+            assertThat(authentication.accessRole(nomination.userId(), nomination.sessionId())).contains(Role.STUDENT);
+            approve(assertion, key, "FIRST_ADMIN_PROVISIONED", nomination.operationId(), "disposable",
+                    "userId", nomination.userId().toString(), "sessionId", nomination.sessionId().toString());
+            command.run(args);
+            command.run(args);
+            assertThat(authentication.accessRole(nomination.userId(), nomination.sessionId())).contains(Role.ADMIN);
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM operator_receipts", Integer.class)).isEqualTo(2);
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM outbox_events", Integer.class)).isOne();
+        } finally {
+            db.update("DELETE FROM institutional_policies");
+        }
+    }
+
+    private static void approve(Path assertion, RSAKey key, String kind, UUID id, String target, String... claims) throws Exception {
+        var now = Instant.now();
+        var approval = new JWTClaimsSet.Builder().issuer(OPERATOR.issuer()).subject(OPERATOR.subject())
+                .audience("unispace-operator").issueTime(Date.from(now.minusSeconds(1)))
+                .expirationTime(Date.from(now.plusSeconds(120))).claim("operation", kind)
+                .claim("operationId", id.toString()).claim("target", target).claim("changeReference", CHANGE);
+        for (int i = 0; i < claims.length; i += 2) approval.claim(claims[i], claims[i + 1]);
+        var jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(), approval.build());
+        jwt.sign(new RSASSASigner(key));
+        Files.writeString(assertion, jwt.serialize());
+    }
+
     @BeforeEach
     void prepare() throws Exception {
         db.update("DELETE FROM outbox_events");
         db.update("DELETE FROM audit_events");
+        db.update("DELETE FROM operator_receipts");
         db.update("UPDATE users SET role='STUDENT' WHERE role='ADMIN'");
         db.update("""
                 UPDATE administration_guard SET first_admin_operation_id=NULL,first_admin_user_id=NULL,
@@ -262,6 +338,8 @@ class FirstAdminProvisioningTests {
         assertThatThrownBy(() -> service.provision(changedReference)).hasMessageContaining("receipt");
         assertGrant();
         db.update("DELETE FROM audit_events");
+        assertThat(service.provision(nomination)).isEqualTo(Result.ALREADY_RECORDED);
+        db.update("DELETE FROM operator_receipts");
         assertThatThrownBy(() -> service.provision(nomination)).hasMessageContaining("receipt");
         assertThat(db.queryForObject("SELECT COUNT(*) FROM outbox_events", Integer.class)).isOne();
     }

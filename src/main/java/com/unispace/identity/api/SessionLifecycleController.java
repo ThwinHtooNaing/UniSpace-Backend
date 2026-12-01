@@ -54,9 +54,8 @@ public class SessionLifecycleController {
     ResponseEntity<Void> signOut(HttpServletRequest request, @AuthenticationPrincipal Object principal) {
         requireNonFlow(principal);
         String credential = refreshBody(request);
+        if (credential != null && request.getHeader(HttpHeaders.AUTHORIZATION) != null) throw new InvalidRequest();
         if (principal instanceof AccessSession bearer) {
-            // The candidate defines two separate messages and leaves mixed-credential precedence unresolved.
-            if (credential != null) throw new InvalidRequest();
             sessions.signOut(bearer);
         } else {
             if (request.getHeader(HttpHeaders.AUTHORIZATION) != null || credential == null) {

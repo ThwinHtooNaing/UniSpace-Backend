@@ -20,6 +20,14 @@ public final class HttpsSmokeInstrumentation extends Instrumentation {
             runGoogleDiagnostics();
             return;
         }
+        if ("session-keystore".equals(arguments.getString("mode"))) {
+            runSessionKeystore();
+            return;
+        }
+        if ("google-exchange-https".equals(arguments.getString("mode"))) {
+            runGoogleExchangeHttps();
+            return;
+        }
         var result = new Bundle();
         int status = Activity.RESULT_CANCELED;
         try {
@@ -47,6 +55,33 @@ public final class HttpsSmokeInstrumentation extends Instrumentation {
             result.putString("stream", "\nFAIL: " + failure.getClass().getSimpleName() + "\n");
         }
         finish(status, result);
+    }
+
+    private void runSessionKeystore() {
+        var result = new Bundle();
+        try {
+            result.putString("stream", "\n" + new SessionKeystoreChecks(getTargetContext()).run());
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception | AssertionError failure) {
+            result.putString("stream", "\nFAIL: " + failure.getClass().getSimpleName() + "\n");
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void runGoogleExchangeHttps() {
+        var result = new Bundle();
+        try {
+            String report = new GoogleExchangeHttpsChecks(new DeviceVault(getTargetContext()),
+                    certificate("certificate"), certificate("unrelatedCertificate")).run();
+            result.putString("stream", "\n" + report);
+            finish(Activity.RESULT_OK, result);
+        } catch (AssertionError failure) {
+            result.putString("stream", "\nFAIL: " + failure.getMessage() + "\n");
+            finish(Activity.RESULT_CANCELED, result);
+        } catch (Exception failure) {
+            result.putString("stream", "\nFAIL: " + failure.getClass().getSimpleName() + "\n");
+            finish(Activity.RESULT_CANCELED, result);
+        }
     }
 
     private void runGoogleDiagnostics() {

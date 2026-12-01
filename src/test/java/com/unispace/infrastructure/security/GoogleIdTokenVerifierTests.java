@@ -41,10 +41,12 @@ class GoogleIdTokenVerifierTests {
 
     @Test
     void acceptsVerifiedSubjectAndExactNonceWithoutRequiringAnEmailClaim() throws Exception {
-        var proof = verifier.verify(token(claims -> claims.claim("azp", "android-client"), key, JWSAlgorithm.RS256));
+        var proof = verifier.verify(token(claims -> claims.claim("azp", "android-client")
+                .claim("family_name", "Lovelace"), key, JWSAlgorithm.RS256));
         assertThat(proof.subject()).isEqualTo("google-subject");
         assertThat(proof.nonce()).isEqualTo("server-nonce");
         assertThat(proof.firstName()).isEqualTo("Ada");
+        assertThat(proof.lastName()).isEqualTo("Lovelace");
     }
 
     @Test

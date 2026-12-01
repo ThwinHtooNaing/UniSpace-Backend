@@ -16,7 +16,7 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
 
-final class DeviceCryptography {
+public final class DeviceCryptography {
     record Key(String json, byte[] thumbprint, ECPublicKey publicKey) {}
 
     private DeviceCryptography() {}
@@ -74,6 +74,10 @@ final class DeviceCryptography {
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             return false;
         }
+    }
+
+    public static boolean verifyStoredKey(String jwk, byte[] payload, String signature) {
+        return verify(storedKey(jwk), payload, signature);
     }
 
     static String handle(byte[] thumbprint) {

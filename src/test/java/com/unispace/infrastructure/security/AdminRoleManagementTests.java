@@ -385,7 +385,8 @@ class AdminRoleManagementTests {
 
         assertProblem(change(admin, TARGET, "MANAGEMENT", "0"), 401, "AUTHENTICATION_REQUIRED");
         assertRole(TARGET, "STUDENT", "0");
-        assertCounts(0);
+        assertThat(db.queryForList("SELECT action FROM audit_events", String.class)).containsExactly("AUTH_SIGN_OUT");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM outbox_events", Integer.class)).isZero();
     }
 
     @Test void auditFailureRollsBackRoleVersionAndReleasesTheGuard() throws Exception {

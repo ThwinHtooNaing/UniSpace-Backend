@@ -59,6 +59,7 @@ class SessionLifecycleTests {
     private static final AtomicLong IDS = new AtomicLong();
     private static JwtProperties signing;
     private static String refreshKey;
+    private static String activeRefreshKey;
     @Container static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");
     @TempDir static Path directory;
 
@@ -89,7 +90,10 @@ class SessionLifecycleTests {
         var secret = new byte[32];
         new SecureRandom().nextBytes(secret);
         refreshKey = Base64.getEncoder().encodeToString(secret);
+        new SecureRandom().nextBytes(secret);
+        activeRefreshKey = Base64.getEncoder().encodeToString(secret);
         properties.add("unispace.auth.refresh.hmac.key", () -> refreshKey);
+        properties.add("unispace.auth.refresh.hmac.active-key", () -> activeRefreshKey);
     }
 
     @BeforeEach
@@ -118,7 +122,8 @@ class SessionLifecycleTests {
                         "--unispace.jwt.keys.kid=" + signing.keys().kid(),
                         "--unispace.jwt.keys.signing=" + signing.keys().signing(),
                         "--unispace.jwt.keys.verification=" + signing.keys().verification(),
-                        "--unispace.auth.refresh.hmac.key=" + refreshKey)) {
+                        "--unispace.auth.refresh.hmac.key=" + refreshKey,
+                        "--unispace.auth.refresh.hmac.active-key=" + activeRefreshKey)) {
             var restartedHttp = MockMvcBuilders.webAppContextSetup((WebApplicationContext) restored)
                     .apply(SecurityMockMvcConfigurers.springSecurity()).build();
             var authorization = "/api/v1/me/authorization";
@@ -136,6 +141,28 @@ class SessionLifecycleTests {
                     .andExpect(status().isUnauthorized());
             assertThat(revoked(fixture.device(), "trusted_devices")).isTrue();
         }
+    }
+
+    @Test
+    void acceptsLegacyCurrentAndDetectsLegacyReplayAfterRotationWithTheActiveKey() throws Exception {
+        var fixture = session(null);
+        var sibling = session(null);
+        var candidates = refreshTokens.verificationDigests(fixture.refresh());
+        assertThat(candidates).hasSize(2);
+        String legacy = HexFormat.of().formatHex(candidates.getLast());
+        db.update("UPDATE auth_sessions SET refresh_token_hash=? WHERE id=?", legacy, fixture.session());
+        var response = json(refresh(fixture.refresh()).andExpect(status().isOk()));
+        var replacement = field(response, "refreshToken");
+        assertThat(db.queryForObject("SELECT refresh_token_hash FROM auth_sessions WHERE id=?", String.class,
+                fixture.session())).isEqualTo(hex(replacement));
+        assertThat(db.queryForObject("SELECT HEX(token_digest) FROM consumed_refresh_tokens WHERE session_id=?",
+                String.class, fixture.session())).isEqualToIgnoringCase(legacy);
+        refresh(fixture.refresh()).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("REFRESH_TOKEN_REUSED"));
+        refresh(replacement).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("SESSION_REVOKED"));
+        refresh(sibling.refresh()).andExpect(status().isOk());
+        assertThat(db.queryForObject("""
+                SELECT CAST(details AS CHAR) FROM audit_events WHERE action='AUTH_REFRESH_REPLAY' AND target_id=?
+                """, String.class, fixture.session().toString())).isEqualTo("{\"outcome\": \"REVOKED\"}");
     }
 
     @Test

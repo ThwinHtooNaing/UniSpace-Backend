@@ -6,6 +6,7 @@ import com.unispace.identity.application.CurrentProfileService.LinkedProviders;
 import com.unispace.identity.application.GoogleSignInService;
 import com.unispace.identity.application.GoogleSignInService.Failure;
 import com.unispace.identity.application.GoogleSignInService.Rejected;
+import com.unispace.identity.persistence.PublicChallengeThrottle;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.util.Map;
@@ -37,9 +38,14 @@ public class GoogleAuthenticationController {
     private static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
     private final GoogleSignInService signIn;
+    private final PublicChallengeThrottle throttle;
+    private final PublicChallengeSource source;
 
-    public GoogleAuthenticationController(GoogleSignInService signIn) {
+    public GoogleAuthenticationController(GoogleSignInService signIn, PublicChallengeThrottle throttle,
+                                          PublicChallengeSource source) {
         this.signIn = signIn;
+        this.throttle = throttle;
+        this.source = source;
     }
 
     @PostMapping("/auth/challenges")
@@ -59,6 +65,7 @@ public class GoogleAuthenticationController {
             }
             default -> throw new InvalidRequest();
         };
+        if (bound == null) throttle.acquire(source.address(request));
         return ResponseEntity.status(HttpStatus.CREATED).header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .body(signIn.challenge(bound));
     }
@@ -77,8 +84,9 @@ public class GoogleAuthenticationController {
         if (request.getQueryString() != null) throw new InvalidRequest();
         var body = body(request, Set.of("provider", "challengeId", "idToken"));
         requireGoogle(body);
-        var response = signIn.link(session, requiredText(body, "challengeId", 128),
-                requiredText(body, "idToken", 16 * 1024));
+        String challengeId = requiredText(body, "challengeId", 128);
+        String token = requiredText(body, "idToken", 16 * 1024);
+        var response = signIn.link(session, challengeId, token);
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(response);
     }
 
@@ -123,6 +131,11 @@ public class GoogleAuthenticationController {
         return problem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED");
     }
 
+    @ExceptionHandler(PublicChallengeThrottle.Limited.class)
+    ResponseEntity<Map<String, Object>> throttled(PublicChallengeThrottle.Limited error) {
+        return problem(HttpStatus.TOO_MANY_REQUESTS, "AUTH_CHALLENGE_RATE_LIMITED", error.retryAfter());
+    }
+
     @ExceptionHandler({DataAccessException.class, TransactionException.class, IllegalStateException.class})
     ResponseEntity<Map<String, Object>> unavailable() {
         return problem(HttpStatus.SERVICE_UNAVAILABLE, Failure.AUTH_PROVIDER_UNAVAILABLE.name());
@@ -134,8 +147,13 @@ public class GoogleAuthenticationController {
     }
 
     private static ResponseEntity<Map<String, Object>> problem(HttpStatus status, String code) {
+        return problem(status, code, null);
+    }
+
+    private static ResponseEntity<Map<String, Object>> problem(HttpStatus status, String code, Integer retryAfter) {
         var response = ResponseEntity.status(status).contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .header(HttpHeaders.CACHE_CONTROL, "no-store");
+        if (retryAfter != null) response.header(HttpHeaders.RETRY_AFTER, retryAfter.toString());
         if (status == HttpStatus.UNAUTHORIZED) response.header(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
         return response.body(Map.of("type", "about:blank", "title", status.getReasonPhrase(), "status", status.value(),
                 "code", code, "traceId", UUID.randomUUID().toString()));

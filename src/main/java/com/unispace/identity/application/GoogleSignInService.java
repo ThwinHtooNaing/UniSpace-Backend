@@ -1,5 +1,6 @@
 package com.unispace.identity.application;
 
+import com.unispace.audit.persistence.AuthenticationAudit;
 import com.unispace.identity.application.AuthenticationStateService.AccessSession;
 import com.unispace.identity.application.CurrentProfileService.LinkedProviders;
 import com.unispace.identity.application.CurrentProfileService.Provider;
@@ -60,17 +61,20 @@ public class GoogleSignInService {
     private final AuthenticationStateService state;
     private final RestrictedFlowTokens tokens;
     private final CurrentProfileService profiles;
+    private final AuthenticationAudit audit;
     private final TransactionTemplate transaction;
     private final TransactionTemplate linkTransaction;
 
     public GoogleSignInService(GoogleIdentityVerifier google, GoogleAuthenticationRepository store,
                                AuthenticationStateService state, RestrictedFlowTokens tokens, CurrentProfileService profiles,
+                               AuthenticationAudit audit,
                                PlatformTransactionManager transactionManager) {
         this.google = google;
         this.store = store;
         this.state = state;
         this.tokens = tokens;
         this.profiles = profiles;
+        this.audit = audit;
         this.transaction = new TransactionTemplate(transactionManager);
         this.linkTransaction = new TransactionTemplate(transactionManager);
         this.linkTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -95,10 +99,12 @@ public class GoogleSignInService {
 
     public FlowResponse exchange(String challengeId, String idToken) {
         var challenge = store.findSignInChallenge(digest(challengeId)).orElseThrow(GoogleSignInService::invalidChallenge);
-        var proof = verify(challenge, idToken);
-        byte[] nonceDigest = digest(proof.nonce());
-        // A competing first sign-in may win the provider-subject unique key. Retry only after rollback.
-        return retryTransaction(() -> transaction.execute(status -> finishExchange(challenge, proof, nonceDigest)));
+        return audit.captureProvider(null, challenge.id(), () -> {
+            var proof = verify(challenge, idToken);
+            byte[] nonceDigest = digest(proof.nonce());
+            // A competing first sign-in may win the provider-subject unique key. Retry only after rollback.
+            return retryTransaction(() -> transaction.execute(status -> finishExchange(challenge, proof, nonceDigest)));
+        });
     }
 
     public LinkedProviders link(AccessSession session, String challengeId, String idToken) {
@@ -106,10 +112,12 @@ public class GoogleSignInService {
         byte[] challengeDigest = digest(challengeId);
         var challenge = store.findLinkChallenge(challengeDigest, session.userId(), session.sessionId())
                 .orElseThrow(GoogleSignInService::invalidChallenge);
-        // Provider verification may consult JWKs. Run it before taking any database locks.
-        var proof = verify(challenge, idToken);
-        var result = retryTransaction(() -> linkTransaction.execute(status -> finishLink(session, challengeDigest, proof)));
-        return result.orElseThrow(() -> new Rejected(Failure.PROVIDER_LINK_CONFLICT));
+        return audit.captureProvider(session.userId(), challenge.id(), () -> {
+            // Provider verification may consult JWKs. Run it before taking any database locks.
+            var proof = verify(challenge, idToken);
+            var result = retryTransaction(() -> linkTransaction.execute(status -> finishLink(session, challengeDigest, proof)));
+            return result.orElseThrow(() -> new Rejected(Failure.PROVIDER_LINK_CONFLICT));
+        });
     }
 
     private GoogleIdentityVerifier.Proof verify(Challenge challenge, String idToken) {

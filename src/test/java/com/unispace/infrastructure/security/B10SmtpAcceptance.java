@@ -3,6 +3,7 @@ package com.unispace.infrastructure.security;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -146,11 +147,21 @@ class B10SmtpAcceptance {
         if (!LIVE) {
             assertThatThrownBy(() -> mail.send("different@university.example", "123456"))
                     .isInstanceOf(RegistrationEmailSender.DeliveryFailed.class);
+            verifyRejectedProfileLeavesOnboardingUnchanged(http, token);
         }
 
         form(http, token, put(ROOT + "/onboarding/profile"),
-                Map.of("firstName", "B10", "lastName", "Fixture", "studentId", "ST1001"))
+                Map.of("firstName", "B10", "lastName", LIVE ? "Fixture" : "Acceptance", "studentId", "ST1001"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.nextAction").value("EMAIL_REQUIRED"));
+        if (!LIVE) {
+            http.perform(get(ROOT + "/onboarding").header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.nextAction").value("EMAIL_REQUIRED"))
+                    .andExpect(jsonPath("$.profile.firstName").value("B10"))
+                    .andExpect(jsonPath("$.profile.lastName").value("Acceptance"))
+                    .andExpect(jsonPath("$.profile.studentId").value("ST1001"));
+            assertThat(mail.attempted.get()).isFalse();
+        }
         var issued = form(http, token, post(ROOT + "/university-email/challenges"), Map.of("email", mail.destination))
                 .andExpect(status().isCreated()).andExpect(jsonPath("$.expiresInSeconds").value(600))
                 .andExpect(jsonPath("$.resendAfterSeconds").value(60)).andExpect(jsonPath("$.code").doesNotExist())
@@ -169,9 +180,35 @@ class B10SmtpAcceptance {
         assertThat(db.queryForObject("SELECT COUNT(*) FROM auth_sessions", Integer.class)).isZero();
         if (LIVE) record("otp-verified", "");
         if (!LIVE) {
+            assertThat(mail.attempted.get()).isTrue();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM email_challenges", Integer.class)).isOne();
             assertThatThrownBy(() -> mail.send(mail.destination, "123456"))
                     .isInstanceOf(RegistrationEmailSender.DeliveryFailed.class);
         }
+    }
+
+    private void verifyRejectedProfileLeavesOnboardingUnchanged(MockMvc http, String token) throws Exception {
+        assertThat(db.queryForObject("SELECT student_id_pattern FROM institutional_policies", String.class))
+                .isEqualTo("^ST1001$");
+        for (String studentId : new String[]{"ST100I", "st1001"}) {
+            form(http, token, put(ROOT + "/onboarding/profile"),
+                    Map.of("firstName", "B10", "lastName", "Acceptance", "studentId", studentId))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("STUDENT_ID_INVALID"));
+        }
+        db.update("UPDATE institutional_policies SET student_id_pattern=?", "^ST1002$");
+        try {
+            form(http, token, put(ROOT + "/onboarding/profile"),
+                    Map.of("firstName", "B10", "lastName", "Acceptance", "studentId", "ST1001"))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("STUDENT_ID_INVALID"));
+        } finally {
+            db.update("UPDATE institutional_policies SET student_id_pattern=?", "^ST1001$");
+        }
+        http.perform(get(ROOT + "/onboarding").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.nextAction").value("PROFILE_REQUIRED"));
+        form(http, token, post(ROOT + "/university-email/challenges"), Map.of("email", mail.destination))
+                .andExpect(status().isForbidden());
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM email_challenges", Integer.class)).isZero();
+        assertThat(mail.attempted.get()).isFalse();
     }
 
     private String registrationFixture(String destination) {
@@ -182,8 +219,8 @@ class B10SmtpAcceptance {
         String domain = destination.substring(destination.lastIndexOf('@') + 1).toLowerCase(Locale.ROOT);
         db.update("""
                 INSERT INTO institutional_policies (student_id_pattern,allowed_email_domains,revision,updated_by_user_id,updated_at)
-                VALUES ('ST[0-9]{4}',JSON_ARRAY(?),1,1,UTC_TIMESTAMP(6))
-                """, domain);
+                VALUES (?,JSON_ARRAY(?),1,1,UTC_TIMESTAMP(6))
+                """, LIVE ? "ST[0-9]{4}" : "^ST1001$", domain);
         db.update("""
                 INSERT INTO provider_auth_challenges (id,challenge_id_digest,provider,purpose,nonce_digest,created_at,expires_at,consumed_at)
                 VALUES (1,UNHEX(SHA2('b10-smtp-challenge',256)),'GOOGLE','SIGN_IN',UNHEX(SHA2('b10-smtp-nonce',256)),

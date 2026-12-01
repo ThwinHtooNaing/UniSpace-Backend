@@ -16,11 +16,12 @@ public class AuditRetention {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public int purgeBatch(int limit) {
         if (limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid audit cleanup batch size");
-        // These two operator records also hold retry receipts. Preserve them until that receipt storage is moved.
         return jdbc.update("""
                 DELETE FROM audit_events WHERE retention_until<=UTC_TIMESTAMP(6)
                   AND occurred_at<=UTC_TIMESTAMP(6)-INTERVAL 365 DAY
-                  AND action NOT IN ('INITIAL_POLICY_SEEDED','FIRST_ADMIN_PROVISIONED')
+                  AND (action NOT IN ('INITIAL_POLICY_SEEDED','FIRST_ADMIN_PROVISIONED') OR EXISTS (
+                      SELECT 1 FROM operator_receipts WHERE kind=audit_events.action
+                        AND operation_id=audit_events.correlation_id AND target_id=audit_events.target_id))
                 ORDER BY retention_until,id LIMIT ?
                 """, limit);
     }

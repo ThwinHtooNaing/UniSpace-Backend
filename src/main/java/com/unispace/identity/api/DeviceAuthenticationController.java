@@ -1,5 +1,6 @@
 package com.unispace.identity.api;
 
+import com.unispace.audit.persistence.AuthenticationAudit;
 import com.unispace.identity.application.AuthenticatedSession;
 import com.unispace.identity.application.AuthenticationStateService;
 import com.unispace.identity.application.AuthenticationStateService.RegistrationFlow;
@@ -39,9 +40,11 @@ public class DeviceAuthenticationController {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
     private static final int MAX_BODY = 4096;
     private final DeviceAuthenticationService devices;
+    private final AuthenticationAudit audit;
 
-    public DeviceAuthenticationController(DeviceAuthenticationService devices) {
+    public DeviceAuthenticationController(DeviceAuthenticationService devices, AuthenticationAudit audit) {
         this.devices = devices;
+        this.audit = audit;
     }
 
     @PostMapping
@@ -55,7 +58,8 @@ public class DeviceAuthenticationController {
     ResponseEntity<Map<String,Object>> otp(@AuthenticationPrincipal RegistrationFlow flow,
                                           @PathVariable String id, HttpServletRequest request) {
         var body = read(request, Set.of("code"), Set.of("code"));
-        return response(HttpStatus.OK).body(devices.verifyOtp(flow, id, text(body, "code", 128)));
+        return response(HttpStatus.OK).body(audit.capture(AuthenticationAudit.Event.DEVICE_OTP, flow.userId(),
+                () -> devices.verifyOtp(flow, id, text(body, "code", 128))));
     }
 
     @PostMapping("/{id}/register-key")
@@ -71,14 +75,16 @@ public class DeviceAuthenticationController {
         var parts = new HashMap<String, Object>();
         jwk.properties().forEach(field -> parts.put(field.getKey(),
                 field.getValue().isString() ? field.getValue().asString() : field.getValue()));
-        return response(HttpStatus.OK).body(devices.register(flow, id, parts));
+        return response(HttpStatus.OK).body(audit.capture(AuthenticationAudit.Event.DEVICE_KEY_ENROLLMENT, flow.userId(),
+                () -> devices.register(flow, id, parts)));
     }
 
     @PostMapping("/{id}/verify-proof")
     ResponseEntity<AuthenticatedSession> proof(@AuthenticationPrincipal RegistrationFlow flow,
                                                               @PathVariable String id, HttpServletRequest request) {
         var body = read(request, Set.of("signature"), Set.of("signature"));
-        return response(HttpStatus.OK).body(devices.verifyProof(flow, id, text(body, "signature", 128)));
+        return response(HttpStatus.OK).body(audit.capture(AuthenticationAudit.Event.DEVICE_PROOF, flow.userId(),
+                () -> devices.verifyProof(flow, id, text(body, "signature", 128))));
     }
 
     private static JsonNode read(HttpServletRequest request, Set<String> required, Set<String> allowed) {

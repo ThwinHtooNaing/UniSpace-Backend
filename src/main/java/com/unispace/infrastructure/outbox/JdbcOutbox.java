@@ -20,18 +20,19 @@ public class JdbcOutbox implements NotificationOutbox {
     static final int MAX_ATTEMPTS = 5;
     private static final int LEASE_SECONDS = 60;
     private static final int INITIAL_RETRY_SECONDS = 5;
-    private static final String INBOX_EVENTS = """
+    private static final String SELECT_EVENTS = """
             SELECT id,aggregate_type,aggregate_id,attempt_count,deduplication_key,
                    JSON_UNQUOTE(JSON_EXTRACT(payload,'$.recipientId')) AS recipient_id,
-                   JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind')) AS kind
-            FROM outbox_events WHERE event_type='INBOX_NOTIFICATION' AND event_version=1 AND
+                   JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind')) AS kind,
+                   payload->>'$.deviceId' AS device_id,payload->>'$.revision' AS revision
+            FROM outbox_events WHERE event_type=? AND event_version=1 AND
             """;
     private static final String CURRENT_LEASE = """
             WHERE id=? AND status='PROCESSING' AND claimed_by=? AND claim_expires_at>UTC_TIMESTAMP(6)
             """;
 
     record Event(BigInteger id, String targetType, String targetId, int attempts, String recipientId, String kind,
-                 String deduplicationKey) {}
+                 String deduplicationKey, String deviceId, String revision) {}
     record Claim(Event event, String leaseToken) {}
     record ReviewIntent(BigInteger eventId, String recipient, boolean resolved) {}
 
@@ -70,7 +71,14 @@ public class JdbcOutbox implements NotificationOutbox {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<Claim> claimNext() {
-        var candidate = find("""
+        return claimNext("INBOX_NOTIFICATION");
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Optional<Claim> claimPush() { return claimNext("DEVICE_PUSH"); }
+
+    private Optional<Claim> claimNext(String eventType) {
+        var candidate = find(eventType, """
                 status='PROCESSING' AND claim_expires_at<=UTC_TIMESTAMP(6)
                 ORDER BY claim_expires_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
                 """);
@@ -83,7 +91,7 @@ public class JdbcOutbox implements NotificationOutbox {
             log.warn("Outbox event {} exhausted its attempts after its lease expired", id);
             candidate = Optional.empty();
         }
-        return candidate.or(() -> find("""
+        return candidate.or(() -> find(eventType, """
                 status='PENDING' AND next_attempt_at<=UTC_TIMESTAMP(6)
                 ORDER BY next_attempt_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
                 """)).map(this::claim);
@@ -127,9 +135,18 @@ public class JdbcOutbox implements NotificationOutbox {
 
     @Transactional
     public void fail(Claim claim, boolean permanent) {
+        fail(claim, permanent, INITIAL_RETRY_SECONDS);
+    }
+
+    @Transactional
+    public void retryPush(Claim claim, int minimumDelaySeconds) {
+        fail(claim, false, Math.max(minimumDelaySeconds, 60 << claim.event().attempts()));
+    }
+
+    private void fail(Claim claim, boolean permanent, int minimumDelaySeconds) {
         int attempt = claim.event().attempts() + 1;
         boolean terminal = permanent || attempt >= MAX_ATTEMPTS;
-        int delay = terminal ? 0 : INITIAL_RETRY_SECONDS << (attempt - 1);
+        int delay = terminal ? 0 : Math.max(minimumDelaySeconds, INITIAL_RETRY_SECONDS << (attempt - 1));
         int updated = jdbc.update("""
                 UPDATE outbox_events SET status=?,next_attempt_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)),
                                          claimed_by=NULL,claim_expires_at=NULL
@@ -141,12 +158,17 @@ public class JdbcOutbox implements NotificationOutbox {
         }
     }
 
-    private Optional<Event> find(String eligibility) {
-        return jdbc.query(INBOX_EVENTS + eligibility, rows -> rows.next() ? Optional.of(new Event(
+    boolean hasLease(Claim claim) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM outbox_events " + CURRENT_LEASE + ")",
+                Boolean.class, new BigDecimal(claim.event().id()), claim.leaseToken()));
+    }
+
+    private Optional<Event> find(String eventType, String eligibility) {
+        return jdbc.query(SELECT_EVENTS + eligibility, rows -> rows.next() ? Optional.of(new Event(
                 rows.getBigDecimal("id").toBigIntegerExact(), rows.getString("aggregate_type"),
                 rows.getString("aggregate_id"), rows.getInt("attempt_count"),
-                rows.getString("recipient_id"), rows.getString("kind"), rows.getString("deduplication_key")))
-                : Optional.empty());
+                rows.getString("recipient_id"), rows.getString("kind"), rows.getString("deduplication_key"),
+                rows.getString("device_id"), rows.getString("revision"))) : Optional.empty(), eventType);
     }
 
     private Claim claim(Event event) {

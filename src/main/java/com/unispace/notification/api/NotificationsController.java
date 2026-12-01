@@ -4,6 +4,7 @@ import com.unispace.administration.api.AdministrationHttp.InvalidRequest;
 import com.unispace.identity.application.AuthenticationStateService.AccessSession;
 import com.unispace.identity.application.AuthenticationStateService.DisabledAccountException;
 import com.unispace.notification.application.NotificationOutbox.Kind;
+import com.unispace.notification.application.NotificationDestinations;
 import com.unispace.notification.application.NotificationService;
 import com.unispace.notification.application.NotificationService.Category;
 import com.unispace.notification.application.NotificationService.MarkAll;
@@ -45,9 +46,11 @@ import static com.unispace.administration.api.AdministrationHttp.requireParamete
 @RequestMapping("/api/v1/me")
 public class NotificationsController {
     private final NotificationService notifications;
+    private final NotificationDestinations destinations;
 
-    public NotificationsController(NotificationService notifications) {
+    public NotificationsController(NotificationService notifications, NotificationDestinations destinations) {
         this.notifications = notifications;
+        this.destinations = destinations;
     }
 
     record Destination(String type, String id) {}
@@ -72,6 +75,13 @@ public class NotificationsController {
                                  @RequestParam MultiValueMap<String, String> query) {
         requireParameters(query, Set.of());
         return ok(new Badge(notifications.unread(session)));
+    }
+
+    @GetMapping("/notifications/{notificationId}/destination")
+    ResponseEntity<NotificationDestinations.Destination> resolve(@AuthenticationPrincipal AccessSession session,
+            @PathVariable String notificationId, @RequestParam MultiValueMap<String, String> query) {
+        requireParameters(query, Set.of());
+        return ok(destinations.resolve(session, notificationId).orElseThrow(NotificationService.NotFound::new));
     }
 
     @PatchMapping(path = "/notifications/{notificationId}", consumes = MediaType.APPLICATION_JSON_VALUE)

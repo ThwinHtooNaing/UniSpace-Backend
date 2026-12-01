@@ -138,7 +138,8 @@ paths:
       summary: Start a provider challenge
       description: Optional purpose defaults to SIGN_IN. LINK_PROVIDER issuance requires a current access JWT.
         APPLE is deferred and returns AUTH_PROVIDER_UNAVAILABLE when this controller is enabled.
-        Provider challenges require server Google configuration. Public issuance throttling is outstanding.
+        Provider challenges require server Google configuration. Public SIGN_IN issuance allows up to 20 per source
+        and 300 service-wide per UTC minute. A throttled response includes Retry-After in seconds.
       x-delivery-status: IMPLEMENTED
       x-mvp-requirements:
       - FR-002
@@ -171,6 +172,18 @@ paths:
           $ref: '#/components/responses/Http403'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          description: Public sign-in challenge limit reached.
+          headers:
+            Retry-After:
+              required: true
+              schema: {type: integer, minimum: 1, maximum: 60}
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '503':
           $ref: '#/components/responses/Http503'
       x-error-codes:
@@ -181,6 +194,8 @@ paths:
         '403':
         - ACCESS_DENIED
         - ACCOUNT_DISABLED
+        '429':
+        - AUTH_CHALLENGE_RATE_LIMITED
         '503':
         - AUTH_PROVIDER_UNAVAILABLE
         - AUTH_STATE_UNAVAILABLE
@@ -248,8 +263,8 @@ paths:
       - Onboarding
       operationId: getOnboarding
       summary: Read saved registration progress
-      description: Available to a current provisional flow. Progress omits a lost OTP challenge ID. Retain
-        that ID securely or resend after cooldown.
+      description: Available to a current restricted onboarding flow. If a delivered registration code is
+        still usable on that flow, progress includes its challenge metadata so the client can resume verification.
       x-delivery-status: IMPLEMENTED
       x-mvp-requirements:
       - FR-114
@@ -726,6 +741,7 @@ paths:
       summary: Revoke the current session and device trust
       description: Use a valid access bearer with an empty body, or the refresh body without Authorization.
         Mixed credentials are rejected. An invalid bearer can be rejected before body processing.
+        Confirmed sign-out also invalidates push delivery for the current device.
       x-delivery-status: IMPLEMENTED
       x-mvp-requirements:
       - FR-007
@@ -3018,6 +3034,154 @@ paths:
           $ref: '#/components/responses/Http403'
         '503':
           $ref: '#/components/responses/Notification503'
+  /me/notifications/{notificationId}/destination:
+    get:
+      tags: [Notifications]
+      operationId: resolveNotificationDestination
+      summary: Resolve an inbox item under current authorization
+      description: Accepts the decimal inbox ID or opaque push UUID. Missing or inaccessible destinations and already-decided reviews return 404.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-089]
+      security:
+      - AccessBearer: []
+      parameters:
+      - name: notificationId
+        in: path
+        required: true
+        schema:
+          type: string
+          maxLength: 36
+      responses:
+        '200':
+          description: Authorized typed destination.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [type, id]
+                properties:
+                  type:
+                    type: string
+                    enum: [CHANNEL_REQUEST_REVIEW, EMPTY_CHANNEL_REQUEST_REVIEW, OWN_MEMBERSHIP_REQUEST,
+                      ROLE_REQUEST_REVIEW, OWN_ROLE_REQUEST, PROFILE, CHANNEL, UPLOAD, FILE]
+                  id: {type: string}
+                  channelId: {type: [string, 'null']}
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '404':
+          $ref: '#/components/responses/Http404'
+        '503':
+          $ref: '#/components/responses/Notification503'
+  /me/push-endpoint/challenge:
+    post:
+      tags: [Notifications]
+      operationId: createPushEndpointChallenge
+      summary: Start current-device proof for an FCM token
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-088]
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PushTokenConsent'
+      responses:
+        '201':
+          description: Two-minute single-use proof bound to the session and exact token.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challengeId, payload, expiresInSeconds]
+                properties:
+                  challengeId: {type: string, format: uuid}
+                  payload: {type: string, description: Unpadded base64url bytes to sign with the current device key.}
+                  expiresInSeconds: {type: integer, const: 120}
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+  /me/push-endpoint:
+    put:
+      tags: [Notifications]
+      operationId: registerPushEndpoint
+      summary: Register or replace the current device's FCM token
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-088]
+      security:
+      - AccessBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/PushTokenConsent'
+              - type: object
+                required: [challengeId, signature]
+                properties:
+                  challengeId: {type: string, format: uuid}
+                  signature: {type: string, description: Unpadded base64url DER ECDSA P-256 SHA-256 signature.}
+              unevaluatedProperties: false
+      responses:
+        '204':
+          description: Endpoint registered or replaced.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '409':
+          $ref: '#/components/responses/Http409'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/Http503'
+    delete:
+      tags: [Notifications]
+      operationId: revokePushEndpoint
+      summary: Revoke the current device's FCM token
+      description: Call when Android notification permission is withdrawn. Repeated revocation returns 204.
+      x-delivery-status: IMPLEMENTED
+      x-mvp-requirements: [FR-088]
+      security:
+      - AccessBearer: []
+      responses:
+        '204':
+          description: Current device endpoint is revoked or absent.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          $ref: '#/components/responses/Http400'
+        '401':
+          $ref: '#/components/responses/Http401'
+        '403':
+          $ref: '#/components/responses/Http403'
+        '503':
+          $ref: '#/components/responses/Http503'
   /me/notification-preferences:
     get:
       tags: [Notifications]
@@ -3424,6 +3588,12 @@ components:
       description: Expected application/json for the request mapping. Framework-level errors are outside the
         domain problem contract.
   schemas:
+    PushTokenConsent:
+      type: object
+      required: [token, permissionGranted]
+      properties:
+        token: {type: string, minLength: 1, maxLength: 1536, pattern: '^[A-Za-z0-9_:.=-]+$', writeOnly: true}
+        permissionGranted: {type: boolean, const: true}
     CurrentProfile:
       type: object
       additionalProperties: false
@@ -3617,6 +3787,10 @@ components:
           $ref: '#/components/schemas/UnsignedId'
         uploaderId:
           $ref: '#/components/schemas/UnsignedId'
+        uploaderDisplayName:
+          type: string
+          maxLength: 201
+          description: Registered first and last names of the original uploader, joined by a space. Omitted when either name is unavailable. Display only. Use uploaderId for identity.
         filename:
           type: string
           maxLength: 255
@@ -4366,6 +4540,37 @@ components:
           $ref: '#/components/schemas/Profile'
         universityEmailMasked:
           type: string
+          description: Masked destination of a delivered registration code on this flow, when available.
+        activeOtpChallenge:
+          $ref: '#/components/schemas/ActiveRegistrationOtpChallenge'
+        resendAfterSeconds:
+          type: integer
+          minimum: 0
+          description: >
+            Present on email steps. Server-derived whole seconds until this account can request another
+            registration code, rounded up. Zero means the cooldown has elapsed. An account-level cooldown
+            can apply even when the current flow has no active challenge.
+    ActiveRegistrationOtpChallenge:
+      type: object
+      description: >
+        Present only for a delivered, unexpired, unconsumed registration code with attempts remaining on the
+        authorized restricted flow. Use challengeId with the existing university email verification request.
+      additionalProperties: false
+      required:
+      - challengeId
+      - expiresAt
+      - remainingAttempts
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/UnsignedId'
+        expiresAt:
+          type: string
+          format: date-time
+          description: Absolute challenge expiration time in UTC.
+        remainingAttempts:
+          type: integer
+          minimum: 1
+          maximum: 5
     EmailChallengeRequest:
       type: object
       additionalProperties: false

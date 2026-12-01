@@ -82,12 +82,12 @@ class LanDevProfileTests {
         assertThat(database.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("unispace_b10");
         flyway.validate();
         assertThat(database.queryForList("SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank",
-                String.class)).containsExactly("1", "2", "3", "4", "5", "6");
+                String.class)).containsExactly("1", "2", "3", "4", "5", "6", "7");
         assertThat(database.queryForList("""
                 SELECT constraint_name FROM information_schema.table_constraints WHERE constraint_schema = DATABASE()
                 """, String.class)).contains("fk_channels_owner_membership", "uq_consumed_refresh_digest",
                 "ck_administration_guard_singleton", "fk_membership_requests_successor", "uq_upload_sessions_managed_file",
-                "ck_upload_sessions_managed_intent");
+                "ck_upload_sessions_managed_intent", "fk_push_endpoint_device", "uq_notifications_push_reference");
 
         try (var client = HttpClient.newBuilder().sslContext(testTrust()).connectTimeout(Duration.ofSeconds(5)).build()) {
             var profile = get(client, "/api/v1/me/profile");

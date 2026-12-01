@@ -31,11 +31,15 @@ The separate `assembleDebugAndroidTest` APK runs the same acceptance client's ce
 
 Google and HTTPS have separate status fields. The APK stores the latest Google milestone or result across Activity recreation. `adb logcat -s B10GoogleAttempt` shows fixed event names for challenge preparation, request dispatch, callback, token parsing, and exchange. It also distinguishes cancellation, provider errors, parsing failures, TLS or transport errors, and an interrupted Activity. The diagnostics record no provider response data or exception messages.
 
+`adb logcat -s B10GoogleExchange` shows which submission started, which expected status and problem code the client verified, and the exception class for any submission that stopped. The client reads the error stream for an HTTP rejection and preserves I/O failures while reading that stream. A valid 401 problem response still has to match the expected error code before another exchange can begin.
+
 Build the test APK with `assembleDebugAndroidTest`, install both APKs on a disposable emulator with airplane mode enabled, and run this offline check. The test mode simulates callbacks and uses a stub exchange without launching Credential Manager.
 
 ```powershell
 adb -s $serial shell am instrument -w -r -e mode google-diagnostics com.unispace.pilot.unispace_oauth_pilot.test/com.unispace.acceptance.HttpsSmokeInstrumentation
 ```
+
+For the offline exchange regression, start [GoogleExchangeFixture.java](fixtures/GoogleExchangeFixture.java) with JDK 21 and a disposable PKCS#12 server key containing the IP SAN `10.0.2.2`. Pass the keystore path as its only argument and its password privately through `B10_EXCHANGE_FIXTURE_STORE_PASSWORD`. It listens on host loopback port 18443. On a clean disposable emulator, run the same instrumentation component with `-e mode google-exchange-https` and URL-safe Base64 public certificates in `certificate` and `unrelatedCertificate`. The fixture uses synthetic tokens and does not call Google or a database.
 
 ## Live journey
 

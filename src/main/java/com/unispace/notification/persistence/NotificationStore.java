@@ -5,6 +5,7 @@ import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -45,6 +46,21 @@ public class NotificationStore {
                 row.getString("notification_type"), row.getObject("created_at", LocalDateTime.class),
                 row.getObject("read_at", LocalDateTime.class), row.getString("target_type"), row.getString("target_id")),
                 before.signum() == 0 ? new Object[]{number(user), limit} : new Object[]{number(user), number(before), limit});
+    }
+
+    public Optional<Item> find(BigInteger user, BigInteger id) {
+        return findVisible(user, "id=?", number(id));
+    }
+
+    public Optional<Item> find(BigInteger user, UUID reference) {
+        return findVisible(user, "push_reference=UUID_TO_BIN(?)", reference.toString());
+    }
+
+    private Optional<Item> findVisible(BigInteger user, String selector, Object value) {
+        return jdbc.query(ITEM + VISIBLE + " AND " + selector, row -> row.next() ? Optional.of(new Item(
+                row.getBigDecimal("id").toBigIntegerExact(), row.getString("category"), row.getString("notification_type"),
+                row.getObject("created_at", LocalDateTime.class), row.getObject("read_at", LocalDateTime.class),
+                row.getString("target_type"), row.getString("target_id"))) : Optional.empty(), number(user), value);
     }
 
     public long unread(BigInteger user) {

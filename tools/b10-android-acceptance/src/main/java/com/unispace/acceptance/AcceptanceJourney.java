@@ -2,6 +2,7 @@ package com.unispace.acceptance;
 
 import static com.unispace.acceptance.AcceptanceApi.require;
 
+import android.util.Log;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import org.json.JSONObject;
@@ -70,9 +71,9 @@ final class AcceptanceJourney {
 
     void finishGoogle(GoogleRequest request, String idToken) throws Exception {
         if (!request.returning) {
-            exchange(request.mismatch, idToken, 401, "AUTH_NONCE_MISMATCH");
-            var result = exchange(request.challenge, idToken, 200, null);
-            exchange(request.challenge, idToken, 401, "AUTH_CHALLENGE_INVALID_OR_EXPIRED");
+            exchange("NONCE_MISMATCH", request.mismatch, idToken, 401, "AUTH_NONCE_MISMATCH");
+            var result = exchange("ONBOARDING", request.challenge, idToken, 200, null);
+            exchange("REPLAY", request.challenge, idToken, 401, "AUTH_CHALLENGE_INVALID_OR_EXPIRED");
             require("ONBOARDING_REQUIRED".equals(result.getString("status")), "Expected a fresh provisional Student");
             flow = field(result, "flowToken");
             api().expect("GET", "/me/onboarding", flow, null, 200, null);
@@ -80,7 +81,7 @@ final class AcceptanceJourney {
             advance(Stage.PROFILE);
             return;
         }
-        var account = exchange(request.challenge, idToken, 200, null);
+        var account = exchange("TRUSTED_RETURN", request.challenge, idToken, 200, null);
         require("ACTIVE".equals(account.getString("accountStatus")), "Expected the returning active Student");
         var former = vault.loadSession();
         String deviceId = field(former, "deviceId");
@@ -174,9 +175,17 @@ final class AcceptanceJourney {
         return api().expect("POST", "/auth/challenges", null, json("provider", "GOOGLE"), 201, null);
     }
 
-    private JSONObject exchange(String challenge, String token, int status, String code) throws Exception {
+    private JSONObject exchange(String step, String challenge, String token, int status, String code) throws Exception {
         var proof = json("provider", "GOOGLE").put("challengeId", challenge).put("idToken", token);
-        return api().expect("POST", "/auth/provider-exchange", null, proof, status, code);
+        Log.i("B10GoogleExchange", step + " STARTED");
+        try {
+            var response = api().expect("POST", "/auth/provider-exchange", null, proof, status, code);
+            Log.i("B10GoogleExchange", step + " CHECKED " + status + (code == null ? "" : " " + code));
+            return response;
+        } catch (Exception failure) {
+            Log.w("B10GoogleExchange", step + " STOPPED " + failure.getClass().getSimpleName());
+            throw failure;
+        }
     }
 
     private JSONObject prove(JSONObject challenge, boolean checkNegative) throws Exception {

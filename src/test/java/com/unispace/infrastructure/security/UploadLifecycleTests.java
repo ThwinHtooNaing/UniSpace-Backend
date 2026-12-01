@@ -639,16 +639,28 @@ class UploadLifecycleTests {
         var pending = ready("library-pending", "incomplete.pdf");
         var file = first.fileId();
         var route = "/api/v1/channels/11/files";
-        http.perform(get(route)).andExpect(status().isUnauthorized());
-        api(OUTSIDER, get(route)).andExpect(status().isForbidden());
+        http.perform(get(route)).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.items").doesNotHaveJsonPath());
+        api(OUTSIDER, get(route)).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.items").doesNotHaveJsonPath());
         api(OWNER, get("/api/v1/channels/999/files")).andExpect(status().isNotFound());
+        api(MEMBER, get(route).param("sort", "NAME").param("category", "PDF"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.items[0].uploaderId").value("2"))
+                .andExpect(jsonPath("$.items[0].uploaderDisplayName").value("User 2 Fixture"))
+                .andExpect(jsonPath("$.items[1].uploaderId").value("3"))
+                .andExpect(jsonPath("$.items[1].uploaderDisplayName").value("User 3 Fixture"));
         api(MEMBER, get(route).param("sort", "NAME").param("category", "PDF").param("limit", "1"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].filename").value("Alpha.pdf"))
                 .andExpect(jsonPath("$.items[0].uploaderId").value("2"))
+                .andExpect(jsonPath("$.items[0].uploaderDisplayName").value("User 2 Fixture"))
                 .andExpect(jsonPath("$.items[0].storageKey").doesNotExist())
                 .andExpect(jsonPath("$.nextCursor").value(file.toString()));
-        api(MEMBER, get(route).param("sort", "NAME").param("cursor", file.toString()).param("limit", "1"))
+        api(MEMBER, get(route).param("sort", "NAME").param("category", "PDF")
+                .param("cursor", file.toString()).param("limit", "1"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].fileId").value(second.fileId().toString()))
+                .andExpect(jsonPath("$.items[0].uploaderDisplayName").value("User 3 Fixture"))
                 .andExpect(jsonPath("$.nextCursor").isEmpty());
         api(OWNER, get(route).param("q", "LPH").param("sort", "SIZE"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1));
@@ -656,9 +668,13 @@ class UploadLifecycleTests {
         api(OWNER, get(route).param("limit", "101")).andExpect(status().isBadRequest());
         api(OWNER, get(filePath(row(pending).fileId()))).andExpect(status().isNotFound());
         api(OWNER, post(filePath(row(pending).fileId()) + "/view-grants")).andExpect(status().isNotFound());
-        api(OUTSIDER, get(filePath(file))).andExpect(status().isNotFound());
+        api(OUTSIDER, get(filePath(file))).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.uploaderId").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.uploaderDisplayName").doesNotHaveJsonPath());
         api(MEMBER, get(filePath(file))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.fileId").value(file.toString()))
+                .andExpect(jsonPath("$.uploaderId").value("2"))
+                .andExpect(jsonPath("$.uploaderDisplayName").value("User 2 Fixture"))
                 .andExpect(jsonPath("$.publishedAt").isString())
                 .andExpect(jsonPath("$.storageKey").doesNotExist());
         api(MEMBER, post(filePath(file) + "/view-grants")).andExpect(status().isOk())
@@ -691,18 +707,36 @@ class UploadLifecycleTests {
     }
 
     @Test
+    void b12dOmitsUnavailableUploaderDisplayNameWithoutDroppingTheFileOrUploaderId() throws Exception {
+        var file = published(OWNER, SOURCE, "unnamed-uploader", "notes.pdf");
+        db.update("UPDATE users SET first_name=NULL WHERE id=2");
+        api(MEMBER, get(filePath(file.fileId()))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.uploaderId").value("2"))
+                .andExpect(jsonPath("$.uploaderDisplayName").doesNotHaveJsonPath());
+
+        db.update("UPDATE users SET first_name='User 2',last_name=? WHERE id=2", " \t ");
+        api(MEMBER, get("/api/v1/channels/11/files")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].uploaderId").value("2"))
+                .andExpect(jsonPath("$.items[0].uploaderDisplayName").doesNotHaveJsonPath());
+    }
+
+    @Test
     void b7RenameMoveTrashAndRestoreKeepFileUploaderAndObjectIdentity() throws Exception {
         var first = published(OWNER, SOURCE, "manage-one", "notes.pdf");
         published(OUTSIDER, OTHER_CHANNEL, "manage-two", "renamed.pdf");
         var target = filePath(first.fileId());
-        api(MEMBER, patch(target + "/name"), "{\"filename\":\"other.pdf\"}").andExpect(status().isForbidden());
+        api(MEMBER, patch(target + "/name"), "{\"filename\":\"other.pdf\"}").andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.uploaderDisplayName").doesNotHaveJsonPath());
         api(OWNER, patch(target + "/name"), "{\"filename\":\"renamed.ppt\"}").andExpect(status().isBadRequest());
-        api(OWNER, patch(target + "/name"), "{\"filename\":\"renamed.pdf\"}").andExpect(status().isOk());
+        api(OWNER, patch(target + "/name"), "{\"filename\":\"renamed.pdf\"}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.uploaderDisplayName").value("User 2 Fixture"));
         api(OWNER, post(target + "/move"), "{\"destinationChannelId\":\"12\"}").andExpect(status().isForbidden());
         api(ADMIN, post(target + "/move"), "{\"destinationChannelId\":\"999\"}").andExpect(status().isNotFound());
         api(ADMIN, post(target + "/move"), "{\"destinationChannelId\":\"12\"}").andExpect(status().isOk())
                 .andExpect(jsonPath("$.filename").value("renamed (1).pdf"))
-                .andExpect(jsonPath("$.uploaderId").value("2")).andExpect(jsonPath("$.channelId").value("12"));
+                .andExpect(jsonPath("$.uploaderId").value("2")).andExpect(jsonPath("$.channelId").value("12"))
+                .andExpect(jsonPath("$.uploaderDisplayName").value("User 2 Fixture"));
         api(OWNER, get(target)).andExpect(status().isNotFound());
         api(OUTSIDER, get(target)).andExpect(status().isOk());
         api(OWNER, get(ROOT + first.id())).andExpect(status().isOk())
@@ -711,21 +745,26 @@ class UploadLifecycleTests {
                 .andExpect(jsonPath("$.session.filename").isEmpty());
         api(OUTSIDER, post(target + "/trash")).andExpect(status().isForbidden()); // A channel owner is not a file owner.
         api(ADMIN, post(target + "/trash")).andExpect(status().isOk())
-                .andExpect(jsonPath("$.state").value("TRASHED")).andExpect(jsonPath("$.trashExpiresAt").isString());
-        api(ADMIN, post(target + "/trash")).andExpect(status().isOk());
+                .andExpect(jsonPath("$.state").value("TRASHED")).andExpect(jsonPath("$.trashExpiresAt").isString())
+                .andExpect(jsonPath("$.uploaderDisplayName").value("User 2 Fixture"));
+        api(ADMIN, post(target + "/trash")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.uploaderDisplayName").value("User 2 Fixture"));
         api(ADMIN, get(target)).andExpect(status().isNotFound());
         api(ADMIN, post(target + "/download-grants")).andExpect(status().isNotFound());
         api(OWNER, get("/api/v1/channels/12/trash")).andExpect(status().isForbidden());
         api(OUTSIDER, get("/api/v1/channels/12/trash")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.items").isEmpty());
         api(ADMIN, get("/api/v1/channels/12/trash")).andExpect(status().isOk())
-                .andExpect(jsonPath("$.items[0].fileId").value(first.fileId().toString()));
+                .andExpect(jsonPath("$.items[0].fileId").value(first.fileId().toString()))
+                .andExpect(jsonPath("$.items[0].uploaderId").value("2"))
+                .andExpect(jsonPath("$.items[0].uploaderDisplayName").value("User 2 Fixture"));
         assertThat(storage.deletions.get()).isZero();
         published(OUTSIDER, OTHER_CHANNEL, "manage-three", "renamed (1).pdf");
         api(OWNER, post(target + "/restore")).andExpect(status().isNotFound());
         api(ADMIN, post(target + "/restore")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.filename").value("renamed (1) (1).pdf"))
-                .andExpect(jsonPath("$.channelId").value("12")).andExpect(jsonPath("$.uploaderId").value("2"));
+                .andExpect(jsonPath("$.channelId").value("12")).andExpect(jsonPath("$.uploaderId").value("2"))
+                .andExpect(jsonPath("$.uploaderDisplayName").value("User 2 Fixture"));
         assertThat(row(first.id()).objectKey()).isEqualTo(first.objectKey());
         assertThat(row(first.id()).channelId()).isEqualTo(SOURCE);
         for (String event : List.of("FILE_RENAMED", "FILE_MOVED", "FILE_TRASHED", "FILE_RESTORED")) {

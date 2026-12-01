@@ -13,6 +13,7 @@ import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 final class AcceptanceApi {
@@ -73,12 +74,14 @@ final class AcceptanceApi {
         }
     }
 
-    private static String problemCode(InputStream input) {
+    private static String problemCode(InputStream input) throws IOException {
+        if (input == null) return "";
+        var text = new String(read(input, 65_536), StandardCharsets.UTF_8);
         try {
-            var body = new JSONObject(new String(read(input, 65_536), StandardCharsets.UTF_8));
+            var body = new JSONObject(text);
             String code = body.optString("code");
             return code.matches("[A-Z][A-Z0-9_]{0,79}") ? code : "";
-        } catch (Exception ignored) {
+        } catch (JSONException ignored) {
             return "";
         }
     }

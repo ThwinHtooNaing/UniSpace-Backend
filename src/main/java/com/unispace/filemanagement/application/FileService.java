@@ -3,6 +3,7 @@ package com.unispace.filemanagement.application;
 import static com.unispace.audit.application.AuditWriter.FileAction.*;
 import static com.unispace.filemanagement.application.FileService.Failure.*;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.unispace.audit.application.AuditWriter;
 import com.unispace.audit.application.AuditWriter.FileAction;
 import com.unispace.channel.persistence.ChannelStore;
@@ -62,12 +63,13 @@ public class FileService {
 
     public record Metadata(String fileId, String channelId, String uploaderId, String filename, String category,
                            String mimeType, long sizeBytes, BigInteger durationMs, String state, Instant createdAt,
-                           Instant updatedAt, Instant publishedAt, Instant trashedAt, Instant trashExpiresAt) {
-        private static Metadata from(File file) {
+                           Instant updatedAt, Instant publishedAt, Instant trashedAt, Instant trashExpiresAt,
+                           @JsonInclude(JsonInclude.Include.NON_NULL) String uploaderDisplayName) {
+        private static Metadata from(File file, String uploaderDisplayName) {
             return new Metadata(file.id().toString(), file.channel().toString(), file.uploader().toString(),
                     file.filename(), file.category(), file.mimeType(), file.size(), file.durationMs(), file.state(),
                     utc(file.createdAt()), utc(file.updatedAt()), utc(file.publishedAt()), utc(file.trashedAt()),
-                    utc(file.trashDeadline()));
+                    utc(file.trashDeadline()), uploaderDisplayName);
         }
 
         private static Instant utc(LocalDateTime time) {
@@ -109,13 +111,21 @@ public class FileService {
             var uploader = sort == Sort.TRASHED && !managesAll(role) ? access.userId() : null;
             var page = files.page(channel, uploader, query, category, sort, after, limit);
             if (!page.validCursor()) throw new Rejected(FILE_CURSOR_STALE);
-            var items = page.items().stream().limit(limit).map(Metadata::from).toList();
+            var visibleFiles = page.items().subList(0, Math.min(limit, page.items().size()));
+            var uploaderIds = visibleFiles.stream().map(File::uploader).distinct().toList();
+            var names = files.uploaderDisplayNames(uploaderIds);
+            var items = visibleFiles.stream().map(file -> Metadata.from(file, names.get(file.uploader()))).toList();
             return new Page(items, page.items().size() > limit ? items.getLast().fileId() : null);
         });
     }
 
     public Metadata metadata(AccessSession access, BigInteger id) {
-        return tx(() -> Metadata.from(active(access, id)));
+        return tx(() -> metadata(active(access, id)));
+    }
+
+    private Metadata metadata(File file) {
+        var uploader = file.uploader();
+        return Metadata.from(file, files.uploaderDisplayNames(List.of(uploader)).get(uploader));
     }
 
     public UploadStorage.Authorization grant(AccessSession access, BigInteger id, boolean download) {
@@ -170,10 +180,10 @@ public class FileService {
             String name = UploadRules.validateFilename(filename);
             if (!extension(file.filename()).equalsIgnoreCase(extension(name))) throw new Rejected(INVALID_FILENAME);
             String selected = availableName(file, file.channel(), name);
-            if (selected.equals(file.filename())) return Metadata.from(file);
+            if (selected.equals(file.filename())) return metadata(file);
             files.activate(file, file.channel(), selected);
             changed(access, file, FILE_RENAMED, null, Kind.FILE_RENAMED);
-            return Metadata.from(find(id));
+            return metadata(find(id));
         });
     }
 
@@ -181,10 +191,10 @@ public class FileService {
         return tx(() -> {
             var file = manageable(access, id, destination);
             requireState(file, "ACTIVE");
-            if (destination.equals(file.channel())) return Metadata.from(file);
+            if (destination.equals(file.channel())) return metadata(file);
             files.activate(file, destination, availableName(file, destination, file.filename()));
             changed(access, file, FILE_MOVED, destination, Kind.FILE_MOVED);
-            return Metadata.from(find(id));
+            return metadata(find(id));
         });
     }
 
@@ -193,12 +203,12 @@ public class FileService {
             var file = manageable(access, id, null);
             if (file.state().equals("TRASHED")) {
                 requireRestorable(file);
-                return Metadata.from(file);
+                return metadata(file);
             }
             requireState(file, "ACTIVE");
             files.trash(file);
             changed(access, file, FILE_TRASHED, null, Kind.FILE_TRASHED);
-            return Metadata.from(find(id));
+            return metadata(find(id));
         });
     }
 
@@ -215,7 +225,7 @@ public class FileService {
             requireSameFile(snapshot, file);
             files.activate(file, file.restoreChannel(), availableName(file, file.restoreChannel(), file.filename()));
             changed(access, file, FILE_RESTORED, file.restoreChannel(), Kind.FILE_RESTORED);
-            return Metadata.from(find(id));
+            return metadata(find(id));
         });
     }
 

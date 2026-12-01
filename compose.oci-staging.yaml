@@ -1,0 +1,187 @@
+name: unispace-oci-staging
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  app:
+    image: ${STAGING_APP_IMAGE:?Set the verified staging image in staging.env}
+    platform: linux/amd64
+    user: "10001:10001"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/run/config/application-oci-staging.yaml
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/,optional:configtree:/run/providers/
+      SERVER_PORT: "8080"
+      SERVER_FORWARD_HEADERS_STRATEGY: none
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: unispace_staging
+      DB_USERNAME: unispace_runtime
+      DB_PROD_MIGRATIONS_ENABLED: "false"
+      UNISPACE_JWT_ISSUER: ${STAGING_JWT_ISSUER:?Set a staging issuer}
+      UNISPACE_JWT_KEYS_KID: ${STAGING_JWT_KID:?Set the staging signing key ID}
+      UNISPACE_JWT_KEYS_SIGNING: /run/jwt/signing.pem
+      UNISPACE_JWT_KEYS_VERIFICATION: /run/jwt/verification.jwks
+      UNISPACE_AUTH_CHALLENGE_TRUSTED_INGRESS: ${STAGING_TRUSTED_INGRESS:-}
+      UNISPACE_UPLOADS_ENABLED: ${STAGING_UPLOADS_ENABLED:-false}
+      UNISPACE_UPLOADS_CLAMD_HOST: clamav
+      UNISPACE_UPLOADS_CLAMD_PORT: "3310"
+      UNISPACE_PUSH_ENABLED: "false"
+      UNISPACE_OPERATOR_ENABLED: "false"
+    secrets:
+      - source: runtime_password
+        target: DB_PASSWORD
+      - source: otp_key
+        target: unispace.auth.otp.hmac.key
+      - source: refresh_key
+        target: unispace.auth.refresh.hmac.key
+    volumes:
+      - ./deploy/oci-staging/application-oci-staging.yaml:/run/config/application-oci-staging.yaml:ro
+      - ${STAGING_PRIVATE_DIR:?Set an absolute private directory}/db/tls/mysql-ca.p12:/run/db-trust/mysql-ca.p12:ro
+      - ${STAGING_PRIVATE_DIR}/jwt:/run/jwt:ro
+      - ${STAGING_PRIVATE_DIR}/providers:/run/providers:ro
+    ports:
+      - target: 8080
+        published: "${STAGING_HTTP_PORT:-8080}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    networks:
+      database: {}
+      scanner: {}
+      app-egress:
+        gw_priority: 1
+    depends_on:
+      mysql:
+        condition: service_healthy
+      clamav:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "java", "-cp", "/opt/staging/classes", "OciHealth"]
+      interval: 30s
+      timeout: 6s
+      retries: 4
+      start_period: 35s
+    restart: unless-stopped
+    stop_grace_period: 45s
+    mem_limit: 6g
+    cpus: 3.0
+    logging: *logging
+
+  mysql:
+    image: mysql@sha256:6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242
+    platform: linux/amd64
+    command:
+      - mysqld
+      - --ssl-ca=/run/db-tls/ca.pem
+      - --ssl-cert=/run/db-tls/mysql.pem
+      - --ssl-key=/run/db-tls/mysql.key
+      - --require-secure-transport=ON
+      - --mysqlx=OFF
+      - --innodb-buffer-pool-size=4G
+      - --binlog-expire-logs-seconds=604800
+    environment:
+      MYSQL_DATABASE: unispace_staging
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql-root
+      MYSQL_ROOT_HOST: localhost
+    secrets:
+      - source: root_password
+        target: mysql-root
+      - source: runtime_password
+        target: mysql-runtime
+      - source: migration_password
+        target: mysql-migrator
+      - source: backup_password
+        target: mysql-backup
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ${STAGING_PRIVATE_DIR}/db/tls:/run/db-tls:ro
+      - ./deploy/oci-staging/mysql/init-users.sh:/docker-entrypoint-initdb.d/10-unispace-users.sh:ro
+      - ./deploy/oci-staging/mysql/client.sh:/opt/staging/mysql-client.sh:ro
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "sh", "/opt/staging/mysql-client.sh", "health"]
+      interval: 10s
+      timeout: 7s
+      retries: 8
+      start_period: 45s
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 8g
+    cpus: 3.0
+    logging: *logging
+
+  clamav:
+    image: clamav/clamav@sha256:ac15046e610610347c459afabea6683a52cd041c7a10adf5f050ebb05525d62d
+    platform: linux/amd64
+    environment:
+      CLAMD_CONF_StreamMaxLength: 1000M
+      CLAMD_CONF_MaxFileSize: 1000M
+      CLAMD_CONF_MaxScanSize: 1900M
+      CLAMD_CONF_AlertExceedsMax: "yes"
+      CLAMD_CONF_AlertEncrypted: "yes"
+      CLAMD_CONF_MaxThreads: "2"
+      CLAMD_CONF_MaxScanTime: "90000"
+      FRESHCLAM_CHECKS: "4"
+    volumes:
+      - clamav-signatures:/var/lib/clamav
+    networks:
+      scanner: {}
+      scanner-egress:
+        gw_priority: 1
+    healthcheck:
+      test: ["CMD", "clamdscan", "--ping=1"]
+      interval: 30s
+      timeout: 8s
+      retries: 5
+      start_period: 180s
+    restart: unless-stopped
+    mem_limit: 6g
+    cpus: 2.0
+    logging: *logging
+
+  migrator:
+    image: ${STAGING_APP_IMAGE:?Set the verified staging image in staging.env}
+    platform: linux/amd64
+    profiles: [ops]
+    entrypoint: ["java", "-cp", "/opt/staging/classes:/opt/staging/lib/*", "OciFlyway"]
+    command: [validate]
+    secrets:
+      - source: migration_password
+        target: mysql-migrator
+    volumes:
+      - ${STAGING_PRIVATE_DIR}/db/tls/mysql-ca.p12:/run/db-trust/mysql-ca.p12:ro
+    networks: [database]
+    restart: "no"
+    mem_limit: 2g
+    cpus: 2.0
+    logging: *logging
+
+networks:
+  database:
+    internal: true
+  scanner:
+    internal: true
+  app-egress: {}
+  scanner-egress: {}
+
+volumes:
+  mysql-data:
+  clamav-signatures:
+
+secrets:
+  root_password:
+    file: ${STAGING_PRIVATE_DIR}/db/mysql-root
+  runtime_password:
+    file: ${STAGING_PRIVATE_DIR}/db/mysql-runtime
+  migration_password:
+    file: ${STAGING_PRIVATE_DIR}/db/mysql-migrator
+  backup_password:
+    file: ${STAGING_PRIVATE_DIR}/db/mysql-backup
+  otp_key:
+    file: ${STAGING_PRIVATE_DIR}/auth/otp-hmac
+  refresh_key:
+    file: ${STAGING_PRIVATE_DIR}/auth/refresh-hmac

@@ -8,7 +8,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -133,6 +136,23 @@ public class FileStore {
                 .append(",f.id ").append(sort.direction).append(" LIMIT ?");
         args.add(limit + 1);
         return new Page(jdbc.query(sql.toString(), FileStore::file, args.toArray()), true);
+    }
+
+    public Map<BigInteger, String> uploaderDisplayNames(List<BigInteger> uploaderIds) {
+        if (uploaderIds.isEmpty()) return Map.of();
+        String placeholders = String.join(",", Collections.nCopies(uploaderIds.size(), "?"));
+        var ids = uploaderIds.stream().map(FileStore::number).toArray();
+        return jdbc.query("SELECT id,first_name,last_name FROM users WHERE id IN (" + placeholders + ")", rows -> {
+            var names = new HashMap<BigInteger, String>();
+            while (rows.next()) {
+                var firstName = rows.getString("first_name");
+                var lastName = rows.getString("last_name");
+                if (firstName != null && !firstName.isBlank() && lastName != null && !lastName.isBlank()) {
+                    names.put(id(rows, "id"), firstName.strip() + " " + lastName.strip());
+                }
+            }
+            return names;
+        }, ids);
     }
 
     public boolean nameUsed(BigInteger channel, BigInteger except, String filename) {

@@ -1,9 +1,11 @@
 package com.unispace.identity.api;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.unispace.audit.persistence.AuthenticationAudit;
 import com.unispace.identity.application.AuthenticationStateService;
 import com.unispace.identity.application.AuthenticationStateService.RegistrationFlow;
 import com.unispace.identity.application.OnboardingService;
+import com.unispace.identity.application.OnboardingService.ActiveOtpChallenge;
 import com.unispace.identity.application.OnboardingService.Failure;
 import com.unispace.identity.application.OnboardingService.Rejected;
 import jakarta.servlet.http.HttpServletRequest;
@@ -38,20 +40,24 @@ public class OnboardingController {
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
     private final OnboardingService onboarding;
+    private final AuthenticationAudit audit;
 
-    public OnboardingController(OnboardingService onboarding) {
+    public OnboardingController(OnboardingService onboarding, AuthenticationAudit audit) {
         this.onboarding = onboarding;
+        this.audit = audit;
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record ProfileResponse(String firstName, String lastName, String studentId) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    record ProgressResponse(String accountStatus, String nextAction, ProfileResponse profile, String universityEmailMasked) {
+    record ProgressResponse(String accountStatus, String nextAction, ProfileResponse profile, String universityEmailMasked,
+                            ActiveOtpChallenge activeOtpChallenge, Integer resendAfterSeconds) {
         static ProgressResponse from(OnboardingService.Progress progress) {
             var p = progress.profile();
             return new ProgressResponse(progress.accountStatus(), progress.nextAction(),
-                    new ProfileResponse(p.firstName(), p.lastName(), p.studentId()), progress.universityEmailMasked());
+                    new ProfileResponse(p.firstName(), p.lastName(), p.studentId()), progress.universityEmailMasked(),
+                    progress.activeOtpChallenge(), progress.resendAfterSeconds());
         }
     }
 
@@ -78,8 +84,9 @@ public class OnboardingController {
     ResponseEntity<OnboardingService.VerifiedEmail> verify(@AuthenticationPrincipal RegistrationFlow flow,
                                                           HttpServletRequest request) {
         var body = read(request, Set.of("challengeId", "code"));
-        return noStore(HttpStatus.OK).body(onboarding.verify(requireFlow(flow), body.get("challengeId").asString(),
-                body.get("code").asString()));
+        var authenticated = requireFlow(flow);
+        return noStore(HttpStatus.OK).body(audit.capture(AuthenticationAudit.Event.REGISTRATION_OTP, authenticated.userId(),
+                () -> onboarding.verify(authenticated, body.get("challengeId").asString(), body.get("code").asString())));
     }
 
     private static RegistrationFlow requireFlow(RegistrationFlow flow) {

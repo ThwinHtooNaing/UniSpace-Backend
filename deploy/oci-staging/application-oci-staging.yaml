@@ -1,0 +1,8 @@
+spring:
+  datasource:
+    hikari:
+      data-source-properties:
+        trustCertificateKeyStoreUrl: file:/run/db-trust/mysql-ca.p12
+        trustCertificateKeyStoreType: PKCS12
+        trustCertificateKeyStorePassword: changeit
+        fallbackToSystemTrustStore: false

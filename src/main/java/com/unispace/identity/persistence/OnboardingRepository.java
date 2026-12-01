@@ -14,6 +14,7 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class OnboardingRepository {
     public record Profile(String firstName, String lastName, String studentId) {}
+    public record PendingEmail(BigInteger id, String email, LocalDateTime expiresAt, int attempts, boolean active) {}
     public record Challenge(String email, byte[] digest, LocalDateTime createdAt, LocalDateTime expiresAt,
                             int attempts, boolean consumed, boolean invalidated) {}
     public record DeliveredCode(BigInteger id, String email, byte[] digest) {}
@@ -48,12 +49,26 @@ public class OnboardingRepository {
                 """, profile.firstName(), profile.lastName(), profile.studentId(), profile.studentId(), number(userId)));
     }
 
-    public Optional<String> pendingEmail(BigInteger userId) {
+    public Optional<PendingEmail> pendingEmail(RegistrationFlow flow, LocalDateTime now) {
         return jdbc.query("""
-                SELECT destination_email FROM email_challenges
-                WHERE user_id=? AND purpose='REGISTRATION' AND OCTET_LENGTH(code_digest)=32
+                SELECT id,destination_email,expires_at,attempt_count,
+                    invalidated_at IS NULL AND consumed_at IS NULL AND attempt_count<5
+                    AND created_at<=? AND expires_at>? AS active
+                FROM email_challenges
+                WHERE user_id=? AND auth_flow_id=? AND purpose='REGISTRATION' AND OCTET_LENGTH(code_digest)=32
                 ORDER BY id DESC LIMIT 1
-                """, r -> r.next() ? Optional.of(r.getString(1)) : Optional.empty(), number(userId));
+                """, r -> r.next() ? Optional.of(new PendingEmail(r.getBigDecimal("id").toBigIntegerExact(),
+                r.getString("destination_email"), r.getObject("expires_at", LocalDateTime.class),
+                r.getInt("attempt_count"), r.getBoolean("active"))) : Optional.empty(),
+                now, now, number(flow.userId()), number(flow.flowId()));
+    }
+
+    public int resendAfterSeconds(BigInteger userId, String purpose, LocalDateTime now) {
+        // The resend gate applies across this user's flows, including a send still in progress.
+        return jdbc.queryForObject("""
+                SELECT COALESCE((TIMESTAMPDIFF(MICROSECOND, ?, MAX(resend_available_at)) + 999999) DIV 1000000, 0)
+                FROM email_challenges WHERE user_id=? AND purpose=? AND resend_available_at>?
+                """, Integer.class, now, number(userId), purpose, now);
     }
 
     public boolean coolingDown(BigInteger userId, String purpose, LocalDateTime now) {
